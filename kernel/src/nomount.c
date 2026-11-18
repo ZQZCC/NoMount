@@ -559,14 +559,12 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
 			cur_frag = nm_child_frag(nm_entries(array)[id].hash);
 			has_more = true;
 			if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && (!native_view || nm_rule_needs_readdir(node, rule))) {
+				struct inode *r_inode = rule->r_path.dentry ? d_backing_inode(rule->r_path.dentry) : NULL;
 				name_len = node->name_len;
-				if (likely(name_len <= NAME_MAX)) {
-					struct inode *r_inode = rule->r_path.dentry ? d_backing_inode(rule->r_path.dentry) : NULL;
-					memcpy(name_buf, nm_node_name(node), name_len);
-					v_ino = node->v_ino;
-					d_type = r_inode ? nm_mode_to_dtype(r_inode->i_mode) : DT_DIR;
-					do_emit = true;
-				}
+				memcpy(name_buf, nm_node_name(node), name_len);
+				v_ino = node->v_ino;
+				d_type = r_inode ? nm_mode_to_dtype(r_inode->i_mode) : DT_DIR;
+				do_emit = true;
 			}
 			if (id + 1 < (u32)array->count) next_frag = nm_child_frag(nm_entries(array)[id + 1].hash);
 		}
