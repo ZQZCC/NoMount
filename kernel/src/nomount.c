@@ -82,13 +82,13 @@ static struct nm_node *nm_find_child(struct nm_node *parent, const char *name, s
     if (!parent || !(children = rcu_dereference_check(parent->children, lockdep_is_held(&nm_mutex))))
         return NULL;
     entries = nm_entries(children);
-    hash = nm_name_hash(name, len);
     if (!children->bucket_slots) {
         for (i = 0; i < children->count; i++)
-            if (entries[i].hash == hash && nm_child_matches(entries[i].node, name, len))
+            if (nm_child_matches(entries[i].node, name, len))
                 return entries[i].node;
         return NULL;
     }
+    hash = nm_name_hash(name, len);
     bucket = nm_child_bucket(children, hash);
     for (i = children->starts[bucket]; i < children->starts[bucket + 1]; i++)
         if (entries[i].hash == hash && nm_child_matches(entries[i].node, name, len))
@@ -491,7 +491,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     struct dir_context *orig_ctx = proxy->orig_ctx;
     NM_ACTOR_RET ret;
 
-    if (likely(namelen > 0 && !(namelen <= 2 && name[0] == '.' && (namelen == 1 || name[1] == '.')))) {
+    if (likely(namelen > 0)) {
         rcu_guard();
         struct nm_node *node = nm_find_child(proxy->dir_node, name, namelen);
         struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
@@ -2235,7 +2235,7 @@ static __always_inline int nm_list_rules(struct nm_payload *payload, u32 *next_a
 {
     u32 start_bkt = payload->arg1 >> NM_LIST_SKIP_BITS;
     u32 skip = payload->arg1 & NM_LIST_IDX_MASK;
-    u32 bkt, bkt_idx = 0;
+    u32 bkt, bkt_idx;
     char *buf_ptr = payload->buffer;
     char *buf_end = payload->buffer + sizeof(payload->buffer);
     int status = 0;
@@ -2255,13 +2255,14 @@ static __always_inline int nm_list_rules(struct nm_payload *payload, u32 *next_a
         hlist_for_each_entry(node, &nm_nodes_ht[bkt], ht_node) {
             struct nm_rule_array *rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
             if (!rules) continue;
-            for (int i = 0; i < rules->count; i++, bkt_idx++) {
+            int i = min_t(u32, skip, rules->count);
+            skip -= i;
+            bkt_idx += i;
+            for (; i < rules->count; i++, bkt_idx++) {
                 struct nm_rule *r = &rules->rules[i];
                 char *p = NULL;
                 int r_len_str = 0;
                 size_t head_len;
-
-                if (bkt == start_bkt && bkt_idx < skip) continue;
 
                 head_len = sizeof(struct nm_rule_hdr) + node->path_len;
                 if (head_len > (size_t)(buf_end - buf_ptr)) goto list_full;
