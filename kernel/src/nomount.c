@@ -1933,7 +1933,9 @@ static inline void nm_copy_rule(struct nm_rule *dst, const struct nm_rule *src)
 
 static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_node, const struct path *parent, const char *name)
 {
-    if (!nm_is_native_fs_supported(parent->dentry->d_sb)) return;
+    struct super_block *sb = parent->dentry->d_sb;
+    bool native = nm_is_native_fs_supported(sb);
+    if (!native && sb->s_magic != EXT4_SUPER_MAGIC) return;
 
     struct nm_rule_array *rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
     struct nm_rule *rule = &rules->rules[0];
@@ -1944,7 +1946,7 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     struct inode *inode = d_backing_inode(path.dentry);
     if (path.dentry->d_parent == parent->dentry && S_ISREG(inode->i_mode) && inode->i_nlink == 1) {
         node->v_ino = inode->i_ino;
-        node->flags |= NM_NODE_NATIVE_FILE;
+        if (native) node->flags |= NM_NODE_NATIVE_FILE;
     }
     path_put(&path);
 }
