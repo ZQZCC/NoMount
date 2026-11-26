@@ -256,7 +256,7 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
                                        const struct qstr *name, struct dentry *dentry,
                                        struct nm_inode_info *info, unsigned int flags, bool weak)
 {
-    struct nm_inode_info *pinfo = READ_ONCE(parent_inode->i_private);
+    struct nm_inode_info *pinfo = (smp_load_acquire(&parent_inode->i_op) == &nm_dir_iops) ? READ_ONCE(parent_inode->i_private) : NULL;
     struct dentry *backing_parent = pinfo ? pinfo->r_path.dentry : NULL;
     struct dentry *pinned, *backing;
     int mask = MAY_EXEC, ret;
@@ -349,8 +349,11 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     if (match_rule) return 1;
     if (!has_rule && inode && nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = READ_ONCE(inode->i_private);
-        if (info && info->backing_child)
+        if (info && info->backing_child) {
+            if (uid_blocked || (!node && nm_is_uid_blocked(current_fsuid().val)))
+                return nm_drop_dentry(dentry, flags, weak);
             return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags, weak);
+        }
     }
 
     if (has_rule || (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))) || (inode && nm_inode_is_virtual(inode)))
@@ -574,6 +577,8 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     bool uid_blocked = nm_is_uid_blocked(fsuid);
     int res = 0;
 
+    if (unlikely(uid_blocked && !native_view))
+        return 0;
     if (unlikely(nm_is_virtual_pos(ctx->pos)))
         goto emit_virtual;
     if ((opaque && !uid_blocked) || !real_file) {
@@ -1063,22 +1068,18 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     struct nm_rule_info rule_info = {0};
     struct inode *r_dir;
     uid_t fsuid;
-    bool uid_blocked, found = false;
+    bool found = false;
 
-    if (unlikely(!info))
+    if (unlikely(!info || nm_is_uid_blocked((fsuid = current_fsuid().val))))
         goto negative_dentry;
 
-    uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val));
     rcu_read_lock();
     struct nm_node *node = nm_find_child(READ_ONCE(info->node), dentry->d_name.name, dentry->d_name.len);
-    if (node && !uid_blocked) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
+    if (node) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
     rcu_read_unlock();
     if (found) return nm_materialize_rule(dir, dentry, &rule_info, flags);
 
-    if (info->opaque && !uid_blocked)
-        goto negative_dentry;
-
-    if (!info->r_path.dentry)
+    if (info->opaque || !info->r_path.dentry)
         goto negative_dentry;
     r_dir = d_backing_inode(info->r_path.dentry);
     if (!r_dir->i_op || !r_dir->i_op->lookup) return ERR_PTR(-EOPNOTSUPP);
