@@ -257,17 +257,18 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
 {
     struct nm_inode_info *pinfo = (smp_load_acquire(&parent_inode->i_op) == &nm_dir_iops) ? READ_ONCE(parent_inode->i_private) : NULL;
     struct dentry *backing_parent = pinfo ? pinfo->r_path.dentry : NULL;
+    struct inode *b_dir = backing_parent ? d_backing_inode(backing_parent) : NULL;
     struct dentry *pinned, *backing;
     int mask = MAY_EXEC, ret;
     unsigned int hash;
     bool valid;
 
-    if (!backing_parent) return nm_drop_dentry(dentry, flags, weak);
+    if (!b_dir) return nm_drop_dentry(dentry, flags, weak);
     if (READ_ONCE(backing_parent->d_flags) & (DCACHE_OP_HASH | DCACHE_OP_COMPARE))
         goto slow_lookup;
 
     if (flags & LOOKUP_RCU) mask |= MAY_NOT_BLOCK;
-    if ((ret = nm_inode_permission(d_inode(backing_parent), mask))) return (flags & LOOKUP_RCU) ? -ECHILD : ret;
+    if ((ret = nm_inode_permission(b_dir, mask))) return (flags & LOOKUP_RCU) ? -ECHILD : ret;
 
     if (!(pinned = READ_ONCE(info->r_path.dentry)) || !nm_backing_name_matches(pinned, backing_parent, name, &hash))
         goto slow_lookup;
@@ -277,11 +278,11 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
         const struct dentry_operations *dops = READ_ONCE(pinned->d_op);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
-        ret = nm_call_orig_revalidate(dops, d_inode(backing_parent),
+        ret = nm_call_orig_revalidate(dops, b_dir,
             &(struct qstr){ .name = name->name, .len = name->len, .hash = hash },
             pinned, flags & LOOKUP_RCU);
 #else
-        ret = nm_call_orig_revalidate(dops, d_inode(backing_parent), name, pinned, flags & LOOKUP_RCU);
+        ret = nm_call_orig_revalidate(dops, b_dir, name, pinned, flags & LOOKUP_RCU);
 #endif
     }
     if (ret > 0) {
@@ -947,8 +948,7 @@ static ssize_t nm_splice_write(struct pipe_inode_info *pipe, struct file *out,
                                loff_t *ppos, size_t len, unsigned int flags)
 {
     struct file *real_file = out->private_data;
-    if (!real_file) return 0;
-    if (!real_file->f_op->splice_write) return -EINVAL;
+    if (!real_file || !real_file->f_op->splice_write) return -EINVAL;
     return real_file->f_op->splice_write(pipe, real_file, ppos, len, flags);
 }
 
