@@ -1,7 +1,7 @@
 id=nomount
 metamodule=true
 name=NoMount
-version=v2.3.1
+version=v2.4.0
 versionCode=
 author=maxsteeel
 description=基于 VFS 重定向的元模块
