@@ -842,9 +842,9 @@ static int nm_release(struct inode *inode, struct file *file)
 static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
 {
     struct file *real_file = file->private_data;
-    if (real_file) {
+    if (real_file && (whence == SEEK_DATA || whence == SEEK_HOLE)) {
         loff_t ret = vfs_llseek(real_file, offset, whence);
-        if (ret >= 0) file->f_pos = real_file->f_pos;
+        if (ret >= 0) file->f_pos = ret;
         return ret;
     }
     return generic_file_llseek(file, offset, whence);
