@@ -17,7 +17,7 @@
 #include <linux/fscrypt.h>
 #endif
 
-#define NOMOUNT_BASE_VERSION "23"
+#define NOMOUNT_BASE_VERSION "24"
 #ifdef NOMOUNT_COMMIT_COUNT
     #define NOMOUNT_VERSION ""NOMOUNT_BASE_VERSION" ("NOMOUNT_COMMIT_COUNT")"
 #else
@@ -25,6 +25,7 @@
 #endif
 
 #define NM_MAGIC_SIG 0x4E4F4D4F554E54ULL /* "NOMOUNT" in hex */
+#define NM_REQ_MAGIC ((NM_MAGIC_SIG << 8) | 24)
 #define NM_FLAG_IS_DIR      (1 << 0)
 #define NM_FLAG_VIRTUAL_DIR (1 << 1)
 #define NM_FLAG_WHITEOUT    (1 << 2)
@@ -270,15 +271,18 @@ enum {
     NM_CMD_GET_ISOLATED_STATE,
 };
 
-struct nm_payload {
+#define NM_MAX_IO_BYTES (4U << 20)
+
+struct nm_req {
     u64 magic;
+    u64 buf_ptr;
     u32 cmd;
-    u32 target_uid;
-    int status;
-    u32 arg1;
-    u32 data_size;
-    char buffer[4068];
-} __attribute__((packed));
+    u32 flags;
+    u32 in_len;
+    u32 buf_cap;
+    u32 out_len;
+    s32 status;
+};
 
 struct nm_rule_hdr {
     u32 flags;
@@ -286,9 +290,10 @@ struct nm_rule_hdr {
     u32 uid_end;
     u32 deny_start;
     u32 deny_end;
+    u32 r_len;
     u16 v_len;
-    u16 r_len;
-} __attribute__((packed));
+    u16 reserved;
+};
 
 struct nm_del_hdr {
     u32 uid;
@@ -296,7 +301,8 @@ struct nm_del_hdr {
     u32 deny_start;
     u32 deny_end;
     u16 v_len;
-} __attribute__((packed));
+    u16 reserved;
+};
 
 /* * Compat macros * */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)

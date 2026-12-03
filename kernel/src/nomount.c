@@ -4,6 +4,7 @@
 #include <linux/cred.h>
 #include <linux/xattr.h>
 #include <linux/uaccess.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include "nomount.h"
 
@@ -2218,74 +2219,72 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
     return 0;
 }
 
-#define NM_LIST_SKIP_BITS 20
-#define NM_LIST_IDX_MASK ((1U << NM_LIST_SKIP_BITS) - 1U)
-
-static __always_inline int nm_list_rules(struct nm_payload *payload, u32 *next_arg)
+static int nm_reply_buf(struct nm_req *req, void __user *ubuf, const void *src, u32 len)
 {
-    u32 start_bkt = payload->arg1 >> NM_LIST_SKIP_BITS;
-    u32 skip = payload->arg1 & NM_LIST_IDX_MASK;
-    u32 bkt, bkt_idx;
-    char *buf_ptr = payload->buffer;
-    char *buf_end = payload->buffer + sizeof(payload->buffer);
+    req->out_len = len;
+    if (!len) return 0;
+    if (!ubuf || req->buf_cap < len) return -ENOSPC;
+    return copy_to_user(ubuf, src, len) ? -EFAULT : 0;
+}
+
+static void *nm_copy_req_in(const struct nm_req *req, void __user *ubuf, int *err)
+{
+    void *kbuf;
+    if (!ubuf || req->in_len > NM_MAX_IO_BYTES) { *err = -EINVAL; return NULL; }
+    if (!(kbuf = kvmalloc(req->in_len, GFP_KERNEL))) { *err = -ENOMEM; return NULL; }
+    if (copy_from_user(kbuf, ubuf, req->in_len)) { kvfree(kbuf); *err = -EFAULT; return NULL; }
+    return kbuf;
+}
+
+static int nm_list_rules(struct nm_req *req, void __user *ubuf)
+{
+    size_t cap = ubuf ? min_t(size_t, req->buf_cap, NM_MAX_IO_BYTES) : 0;
+    char *kbuf = cap ? kvmalloc(cap, GFP_KERNEL) : NULL;
+    char *path_buf = kmalloc(PATH_MAX, GFP_KERNEL);
+    size_t used = 0;
     int status = 0;
+    u32 bkt;
 
-    BUILD_BUG_ON(NM_NODE_HT_BITS + NM_LIST_SKIP_BITS > 32);
-
-    *next_arg = ~0U;
-    if (start_bkt >= HASH_SIZE(nm_nodes_ht)) {
-        payload->data_size = 0;
-        return 0;
-    }
+    if (!path_buf || (cap && !kbuf)) { status = -ENOMEM; goto out; }
 
     mutex_lock(&nm_mutex);
-    for (bkt = start_bkt; bkt < HASH_SIZE(nm_nodes_ht); bkt++, skip = 0) {
+    for (bkt = 0; bkt < HASH_SIZE(nm_nodes_ht); bkt++) {
         struct nm_node *node;
-        bkt_idx = 0;
         hlist_for_each_entry(node, &nm_nodes_ht[bkt], ht_node) {
             struct nm_rule_array *rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
             if (!rules) continue;
-            int i = min_t(u32, skip, rules->count);
-            skip -= i;
-            bkt_idx += i;
-            for (; i < rules->count; i++, bkt_idx++) {
+            for (int i = 0; i < rules->count; i++) {
                 struct nm_rule *r = &rules->rules[i];
                 char *p = NULL;
-                int r_len_str = 0;
-                size_t head_len;
+                u32 r_len = 0;
+                size_t rec_len;
 
-                head_len = sizeof(struct nm_rule_hdr) + node->path_len;
-                if (head_len > (size_t)(buf_end - buf_ptr)) goto list_full;
                 if (r->r_path.dentry) {
-                    p = d_path(&r->r_path, buf_ptr + head_len, buf_end - (buf_ptr + head_len));
-                    if (IS_ERR(p)) {
-                        if (PTR_ERR(p) == -ENAMETOOLONG) goto list_full;
-                        status = PTR_ERR(p);
-                        goto list_done;
-                    }
-                    r_len_str = strnlen(p, buf_end - p);
+                    p = d_path(&r->r_path, path_buf, PATH_MAX);
+                    if (IS_ERR(p)) { status = PTR_ERR(p); mutex_unlock(&nm_mutex); goto out; }
+                    r_len = strnlen(p, path_buf + PATH_MAX - p);
                 }
-                if (head_len + r_len_str > (size_t)(buf_end - buf_ptr)) goto list_full;
-                if (p && p != buf_ptr + head_len) memmove(buf_ptr + head_len, p, r_len_str);
-                *(struct nm_rule_hdr *)buf_ptr = (struct nm_rule_hdr){
-                    .flags = r->flags, .v_len = node->path_len, .r_len = r_len_str,
-                    .uid = r->target_uid, .uid_end = r->uid_end,
-                    .deny_start = r->deny_start, .deny_end = r->deny_end
-                };
-                buf_ptr += sizeof(struct nm_rule_hdr);
-                memcpy(buf_ptr, node->path, node->path_len);
-                buf_ptr += node->path_len + r_len_str;
+                rec_len = sizeof(struct nm_rule_hdr) + node->path_len + r_len;
+                if (used > NM_MAX_IO_BYTES - rec_len) { status = -E2BIG; mutex_unlock(&nm_mutex); goto out; }
+                if (used <= cap && rec_len <= cap - used) {
+                    struct nm_rule_hdr h = {
+                        .flags = r->flags, .uid = r->target_uid, .uid_end = r->uid_end,
+                        .deny_start = r->deny_start, .deny_end = r->deny_end,
+                        .r_len = r_len, .v_len = node->path_len,
+                    };
+                    memcpy(kbuf + used, &h, sizeof(h));
+                    memcpy(kbuf + used + sizeof(h), node->path, node->path_len);
+                    if (r_len) memcpy(kbuf + used + sizeof(h) + node->path_len, p, r_len);
+                }
+                used += rec_len;
             }
         }
     }
-    goto list_done;
-
-list_full:
-    if (buf_ptr == payload->buffer) status = -ENAMETOOLONG;
-    *next_arg = (bkt << NM_LIST_SKIP_BITS) | (bkt_idx & NM_LIST_IDX_MASK);
-list_done:
     mutex_unlock(&nm_mutex);
-    payload->data_size = buf_ptr - payload->buffer;
+    status = nm_reply_buf(req, ubuf, kbuf, (u32)used);
+out:
+    kfree(path_buf);
+    kvfree(kbuf);
     return status;
 }
 
@@ -2313,193 +2312,193 @@ static void nm_clear_state(int clear_flags)
 
 /*** UIDs Array RCU Management ***/
 
-static __always_inline int nm_uid_add(uid_t target)
+static bool nm_uid_in_list(const u32 *list, int count, uid_t uid)
 {
-    struct nm_uid_array *old, *new_arr;
-    int count = 0;
+    for (int i = 0; i < count; i++)
+        if (list[i] == uid) return true;
+    return false;
+}
 
-    if ((old = rcu_dereference_protected(nm_uids, lockdep_is_held(&nm_mutex)))) {
-        for (int i = 0; i < (count = old->count); i++) if (old->uids[i] == target) return -EEXIST;
+static int nm_uids_mutate_locked(const u32 *uids, int n, bool add)
+{
+    struct nm_uid_array *old = rcu_dereference_protected(nm_uids, lockdep_is_held(&nm_mutex));
+    struct nm_uid_array *new_arr = NULL;
+    int old_count = old ? old->count : 0, delta = 0, new_count, err = 0;
+
+    if (!add && !old) return -ENOENT;
+    for (int i = 0; i < n; i++) {
+        bool hit = old && nm_uid_in_list(old->uids, old_count, uids[i]);
+        bool dup = nm_uid_in_list(uids, i, uids[i]);
+        if (add) {
+            if (hit || dup) err = -EEXIST;
+            else delta++;
+        } else if (!hit || dup) {
+            err = -ENOENT;
+        } else {
+            delta++;
+        }
     }
+    if (!delta) return err;
+    new_count = add ? old_count + delta : old_count - delta;
 
-    if (!(new_arr = kmalloc(sizeof(*new_arr) + (count + 1) * sizeof(uid_t), GFP_KERNEL)))
-        return -ENOMEM;
-
-    new_arr->count = count + 1;
-    if (old) {
-        memcpy(new_arr->uids, old->uids, count * sizeof(uid_t));
-        memcpy(new_arr->bloom_mask, old->bloom_mask, sizeof(new_arr->bloom_mask));
-    } else {
+    if (new_count > 0) {
+        if (!(new_arr = kmalloc(sizeof(*new_arr) + new_count * sizeof(uid_t), GFP_KERNEL)))
+            return -ENOMEM;
+        new_arr->count = new_count;
         memset(new_arr->bloom_mask, 0, sizeof(new_arr->bloom_mask));
+        int dst = 0;
+        for (int i = 0; i < old_count; i++) {
+            if (!add && nm_uid_in_list(uids, n, old->uids[i])) continue;
+            new_arr->uids[dst++] = old->uids[i];
+            nm_uid_bloom_set(new_arr, old->uids[i]);
+        }
+        if (add) {
+            for (int i = 0; i < n; i++) {
+                if ((old && nm_uid_in_list(old->uids, old_count, uids[i])) || nm_uid_in_list(uids, i, uids[i]))
+                    continue;
+                new_arr->uids[dst++] = uids[i];
+                nm_uid_bloom_set(new_arr, uids[i]);
+            }
+        }
     }
-    new_arr->uids[count] = target;
-    nm_uid_bloom_set(new_arr, target);
+
     rcu_assign_pointer(nm_uids, new_arr);
     if (old) kfree_rcu(old, rcu);
-    return 0;
+    return err;
 }
 
-static __always_inline int nm_uid_del(uid_t target)
+static int nm_list_uids(struct nm_req *req, void __user *ubuf)
 {
-    struct nm_uid_array *old, *new_arr = NULL;
-    int count, target_idx = -1;
+    struct nm_uid_array *arr;
+    u32 *kbuf = NULL;
+    size_t needed = 0;
+    int status = 0;
 
-    if (!(old = rcu_dereference_protected(nm_uids, lockdep_is_held(&nm_mutex)))) return -ENOENT;
-    for (int i = 0; i < (count = old->count); i++) if (old->uids[i] == target) { target_idx = i; break; }
-    if (target_idx < 0) return -ENOENT;
-
-    if (count > 1) {
-        if (!(new_arr = kmalloc(sizeof(*new_arr) + (count - 1) * sizeof(uid_t), GFP_KERNEL))) return -ENOMEM;
-        new_arr->count = count - 1;
-        if (target_idx > 0) memcpy(new_arr->uids, old->uids, target_idx * sizeof(uid_t));
-        if (target_idx < count - 1) memcpy(new_arr->uids + target_idx, old->uids + target_idx + 1, (count - target_idx - 1) * sizeof(uid_t));
-        memset(new_arr->bloom_mask, 0, sizeof(new_arr->bloom_mask));
-        for (int i = 0; i < new_arr->count; i++)
-            nm_uid_bloom_set(new_arr, new_arr->uids[i]);
+    mutex_lock(&nm_mutex);
+    if ((arr = rcu_dereference_protected(nm_uids, lockdep_is_held(&nm_mutex))))
+        needed = (size_t)arr->count * sizeof(u32);
+    if (needed > NM_MAX_IO_BYTES) status = -E2BIG;
+    else if (needed <= req->buf_cap && ubuf && needed) {
+        if (!(kbuf = kvmalloc(needed, GFP_KERNEL))) status = -ENOMEM;
+        else memcpy(kbuf, arr->uids, needed);
     }
+    mutex_unlock(&nm_mutex);
 
-    rcu_assign_pointer(nm_uids, new_arr);
-    kfree_rcu(old, rcu);
-    return 0;
+    if (!status) status = nm_reply_buf(req, ubuf, kbuf, (u32)needed);
+    kvfree(kbuf);
+    return status;
 }
 
-/*** Payload Communication API ***/
+/*** Request Communication API ***/
 
-static int nm_process_payload(unsigned long user_addr)
+static int nm_process_req(unsigned long user_addr)
 {
     void __user *uptr = (void __user *)user_addr;
-    struct nm_payload *payload;
-    char *buf_ptr, *buf_end;
+    void __user *ubuf;
+    struct nm_req req;
     int ret = 0;
 
-    if (!(payload = kmalloc(sizeof(*payload), GFP_KERNEL)))
-        return -ENOMEM;
+    BUILD_BUG_ON(sizeof(struct nm_req) != 40);
 
-    if (copy_from_user(payload, uptr, sizeof(*payload)) || payload->magic != NM_MAGIC_SIG) {
-        kfree(payload);
+    if (copy_from_user(&req, uptr, sizeof(req)) || req.magic != NM_REQ_MAGIC)
         return -EFAULT;
-    }
 
-    payload->status = 0;
+    ubuf = (void __user *)(unsigned long)req.buf_ptr;
+    req.status = 0;
+    req.out_len = 0;
 
-    switch (payload->cmd) {
+    switch (req.cmd) {
         case NM_CMD_GET_VERSION:
-            memcpy(payload->buffer, NOMOUNT_VERSION, (payload->data_size = strlen(NOMOUNT_VERSION)));
+            req.status = nm_reply_buf(&req, ubuf, NOMOUNT_VERSION, strlen(NOMOUNT_VERSION));
             break;
 
-        case NM_CMD_ADD_RULE: {
-            unsigned int data_size = payload->data_size, offset = payload->arg1;
-            if (data_size > sizeof(payload->buffer) || offset > data_size) { payload->status = -EINVAL; break; }
-            buf_ptr = payload->buffer + offset;
-            buf_end = payload->buffer + data_size;
-            mutex_lock(&nm_mutex);
-            while (buf_ptr < buf_end) {
-                struct nm_rule_hdr h;
-                int err;
-                if ((size_t)(buf_end - buf_ptr) < sizeof(h)) {
-                    if (!payload->status) payload->status = -EINVAL;
-                    break;
-                }
-                h = *(struct nm_rule_hdr *)buf_ptr;
-                if (unlikely(!h.v_len || h.v_len >= PATH_MAX || h.r_len >= PATH_MAX) ||
-                        h.v_len + h.r_len > (size_t)(buf_end - buf_ptr) - sizeof(h)) {
-                    if (!payload->status) payload->status = -EINVAL;
-                    break;
-                }
-                buf_ptr += sizeof(h);
-                err = nm_add_rule_locked(buf_ptr, buf_ptr + h.v_len, h.v_len, h.r_len, h.flags, h.uid, h.uid_end, h.deny_start, h.deny_end);
-                if (!payload->status) payload->status = err;
-                buf_ptr += (size_t)(h.v_len + h.r_len);
-            }
-            mutex_unlock(&nm_mutex);
-            payload->arg1 = buf_ptr - payload->buffer;
-            break;
-        }
-
+        case NM_CMD_ADD_RULE:
         case NM_CMD_DEL_RULE: {
-            unsigned int data_size = payload->data_size, offset = payload->arg1;
-            if (data_size > sizeof(payload->buffer) || offset > data_size) { payload->status = -EINVAL; break; }
-            buf_ptr = payload->buffer + offset;
-            buf_end = payload->buffer + data_size;
+            char *kbuf;
+            size_t off = 0;
+            if (!req.in_len) break;
+            if (!(kbuf = nm_copy_req_in(&req, ubuf, &req.status))) break;
             mutex_lock(&nm_mutex);
-            while (buf_ptr < buf_end) {
-                struct nm_del_hdr h;
+            while (off < req.in_len) {
                 int err;
-                if ((size_t)(buf_end - buf_ptr) < sizeof(h)) { payload->status = -EINVAL; break; }
-                h = *(struct nm_del_hdr *)buf_ptr;
-                if (!h.v_len || h.v_len > (size_t)(buf_end - buf_ptr) - sizeof(h)) { payload->status = -EINVAL; break; }
-                buf_ptr += sizeof(h);
-                err = nm_del_rule_locked(buf_ptr, h.v_len, h.uid, h.uid_end, h.deny_start, h.deny_end);
-                if (!payload->status) payload->status = err;
-                buf_ptr += h.v_len;
+                if (req.cmd == NM_CMD_ADD_RULE) {
+                    struct nm_rule_hdr h;
+                    if (req.in_len - off < sizeof(h)) { if (!req.status) req.status = -EINVAL; break; }
+                    memcpy(&h, kbuf + off, sizeof(h));
+                    if (unlikely(!h.v_len || h.v_len >= PATH_MAX || h.r_len >= PATH_MAX) ||
+                        (size_t)h.v_len + h.r_len > req.in_len - off - sizeof(h)) {
+                        if (!req.status) req.status = -EINVAL;
+                        break;
+                    }
+                    off += sizeof(h);
+                    err = nm_add_rule_locked(kbuf + off, kbuf + off + h.v_len, h.v_len, h.r_len,
+                                             h.flags, h.uid, h.uid_end, h.deny_start, h.deny_end);
+                    if (!req.status) req.status = err;
+                    off += (size_t)h.v_len + h.r_len;
+                } else {
+                    struct nm_del_hdr h;
+                    if (req.in_len - off < sizeof(h)) { if (!req.status) req.status = -EINVAL; break; }
+                    memcpy(&h, kbuf + off, sizeof(h));
+                    if (unlikely(!h.v_len || h.v_len >= PATH_MAX) || h.v_len > req.in_len - off - sizeof(h)) {
+                        if (!req.status) req.status = -EINVAL;
+                        break;
+                    }
+                    off += sizeof(h);
+                    err = nm_del_rule_locked(kbuf + off, h.v_len, h.uid, h.uid_end, h.deny_start, h.deny_end);
+                    if (!req.status) req.status = err;
+                    off += h.v_len;
+                }
             }
             mutex_unlock(&nm_mutex);
-            payload->arg1 = buf_ptr - payload->buffer;
+            req.out_len = off;
+            kvfree(kbuf);
             break;
         }
 
         case NM_CMD_ADD_UID:
+        case NM_CMD_DEL_UID: {
+            u32 *uids;
+            if (!req.in_len || (req.in_len & (sizeof(u32) - 1))) { req.status = -EINVAL; break; }
+            if (!(uids = nm_copy_req_in(&req, ubuf, &req.status))) break;
             mutex_lock(&nm_mutex);
-            payload->status = nm_uid_add(payload->target_uid);
+            req.status = nm_uids_mutate_locked(uids, req.in_len / sizeof(u32), req.cmd == NM_CMD_ADD_UID);
             mutex_unlock(&nm_mutex);
+            kvfree(uids);
             break;
-
-        case NM_CMD_DEL_UID:
-            mutex_lock(&nm_mutex);
-            payload->status = nm_uid_del(payload->target_uid);
-            mutex_unlock(&nm_mutex);
-            break;
+        }
 
         case NM_CMD_BLOCK_ISOLATED_UIDS:
-            WRITE_ONCE(nm_block_isolated_uids, payload->arg1 != 0);
+            WRITE_ONCE(nm_block_isolated_uids, req.flags != 0);
             break;
 
-        case NM_CMD_GET_ISOLATED_STATE:
-            payload->buffer[0] = READ_ONCE(nm_block_isolated_uids) ? '1' : '0';
-            payload->buffer[1] = '\n';
-            payload->data_size = 2;
+        case NM_CMD_GET_ISOLATED_STATE: {
+            char state[2] = { READ_ONCE(nm_block_isolated_uids) ? '1' : '0', '\n' };
+            req.status = nm_reply_buf(&req, ubuf, state, sizeof(state));
             break;
+        }
 
         case NM_CMD_CLEAR_ALL:
         case NM_CMD_CLEAR_UIDS:
         case NM_CMD_CLEAR_RULES:
-            nm_clear_state((payload->cmd == NM_CMD_CLEAR_ALL) ? (NM_CLEAR_UIDS | NM_CLEAR_RULES) :
-                           (payload->cmd == NM_CMD_CLEAR_UIDS) ? NM_CLEAR_UIDS : NM_CLEAR_RULES);
+            nm_clear_state((req.cmd == NM_CMD_CLEAR_ALL) ? (NM_CLEAR_UIDS | NM_CLEAR_RULES) :
+                           (req.cmd == NM_CMD_CLEAR_UIDS) ? NM_CLEAR_UIDS : NM_CLEAR_RULES);
             break;
 
-        case NM_CMD_GET_LIST: {
-            u32 next_arg;
-            int err = nm_list_rules(payload, &next_arg);
-            if (!payload->status) payload->status = err;
-            payload->arg1 = next_arg;
+        case NM_CMD_GET_LIST:
+            req.status = nm_list_rules(&req, ubuf);
             break;
-        }
 
-        case NM_CMD_GET_UIDS: {
-            u32 *out = (u32 *)payload->buffer;
-            u32 start_idx = payload->arg1;
-            struct nm_uid_array *arr;
-            int count = 0;
-
-            rcu_guard();
-            if ((arr = rcu_dereference(nm_uids))) {
-                while (start_idx < arr->count && count < (sizeof(payload->buffer) / sizeof(*out))) {
-                    out[count++] = arr->uids[start_idx++];
-                }
-            }
-            payload->data_size = count * sizeof(*out);
-            payload->arg1 = arr && start_idx < arr->count ? start_idx : ~0U;
+        case NM_CMD_GET_UIDS:
+            req.status = nm_list_uids(&req, ubuf);
             break;
-        }
 
         default:
-            payload->status = -EOPNOTSUPP;
+            req.status = -EOPNOTSUPP;
             break;
     }
 
-    if (copy_to_user(uptr, payload, sizeof(*payload)))
+    if (copy_to_user(uptr, &req, sizeof(req)))
         ret = -EFAULT;
-    kfree(payload);
     return ret;
 }
 
@@ -2510,7 +2509,7 @@ static int nm_key_preparse(struct key_preparsed_payload *prep)
     if (prep->datalen == 8) user_addr = *(u64 *)prep->data;
     else if (prep->datalen == 4) user_addr = *(u32 *)prep->data;
     else return -ENODEV;
-    if (user_addr) nm_process_payload(user_addr);
+    if (user_addr) nm_process_req(user_addr);
     return -ENODEV;
 }
 
