@@ -173,8 +173,9 @@ else
   fi
 fi
 
-NM_REQUIRED_VER=22
+NM_REQUIRED_VER=24
 NM_CURRENT_VER=$("$MODPATH/bin/nm" version 2>/dev/null | sed -n '1s/^\([0-9][0-9]*\).*/\1/p;1q')
+[ -n "$NM_CURRENT_VER" ] || [ ! -x "$OLD_MODPATH/bin/nm" ] || NM_CURRENT_VER=$("$OLD_MODPATH/bin/nm" version 2>/dev/null | sed -n '1s/^\([0-9][0-9]*\).*/\1/p;1q')
 NM_CURRENT_VER=${NM_CURRENT_VER:-0}
 
 if [ "$NM_CURRENT_VER" -lt "$NM_REQUIRED_VER" ]; then
@@ -188,7 +189,7 @@ if [ "$NM_CURRENT_VER" -lt "$NM_REQUIRED_VER" ]; then
     ui_print "*                                                 *"
     ui_print "* This kernel has an older NoMount built into it. *"
     ui_print "* Flash a kernel with v${NM_REQUIRED_VER}+, or    *"
-    ui_print "* downgrade to NoMount v2.1.x.                    *"
+    ui_print "* reinstall the module matching your driver.      *"
     ui_print "***************************************************"
     ui_print " "
     abort "! Built-in driver v${NM_CURRENT_VER} incompatible (v${NM_REQUIRED_VER} required)"
@@ -208,7 +209,7 @@ if [ "$NM_CURRENT_VER" -lt "$NM_REQUIRED_VER" ]; then
     ui_print "* No compatible driver update is available for    *"
     ui_print "* this kernel. Update your kernel first, then     *"
     ui_print "* reinstall this module. If you cannot update    *"
-    ui_print "* the kernel, downgrade to NoMount v2.1.x.        *"
+    ui_print "* the kernel, reinstall the matching module.      *"
     ui_print "***************************************************"
     ui_print " "
     abort "! Kernel driver v${NM_CURRENT_VER} incompatible (v${NM_REQUIRED_VER} required)"

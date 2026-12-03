@@ -12,15 +12,18 @@ int main(int argc, char **argv) {
     }
 
     int exit_code = 1;
-    struct nm_workspace workspace;
-    struct nm_payload *payload = &workspace.payload;
+    struct nm_io io = { 0 };
     struct nm_args args;
     parse_arguments(argc, argv, &args);
-    payload->magic = NOMOUNT_MAGIC_SIG;
 
-    if (args.action == ACTION_MODULE_LIST) return cmd_module_list(&workspace, &args);
-    if (args.action == ACTION_MODULE_LOAD || args.action == ACTION_MODULE_UNLOAD)
-        return cmd_module_load_or_unload(&workspace, &args, args.action == ACTION_MODULE_LOAD);
+    if (args.action == ACTION_MODULE_LIST) {
+        exit_code = cmd_module_list(&io, &args);
+        goto do_exit;
+    }
+    if (args.action == ACTION_MODULE_LOAD || args.action == ACTION_MODULE_UNLOAD) {
+        exit_code = cmd_module_load_or_unload(&io, &args, args.action == ACTION_MODULE_LOAD);
+        goto do_exit;
+    }
 
     int p_count = 0, needs_cwd = 0;
     if (argc >= 2) {
@@ -52,8 +55,8 @@ int main(int argc, char **argv) {
                 }
             }
             else if (strcmp(argv[i], "--json") == 0 || strcmp(argv[i], "json") == 0) { args.is_json = 1; }
-            else if (strcmp(argv[i], "--whiteout") == 0) { args.is_whiteout = 1; }
-            else if (strcmp(argv[i], "--opaque") == 0) { args.is_opaque = 1; }
+            else if (strcmp(argv[i], "--whiteout") == 0) { args.flags |= NM_FLAG_WHITEOUT; }
+            else if (strcmp(argv[i], "--opaque") == 0) { args.flags |= NM_FLAG_OPAQUE; }
             else { needs_cwd = 1; argv[p_count++] = argv[i]; }
         }
     }
@@ -61,7 +64,7 @@ int main(int argc, char **argv) {
     switch (args.action) {
         case ACTION_RULE_ADD:
         case ACTION_RULE_DEL: {
-            if (args.action == ACTION_RULE_ADD && args.is_whiteout && args.is_opaque) {
+            if (args.action == ACTION_RULE_ADD && (args.flags & NM_FLAG_WHITEOUT) && (args.flags & NM_FLAG_OPAQUE)) {
                 print_literal("nm: --whiteout and --opaque flags are mutually exclusive\n");
                 goto do_exit;
             }
@@ -75,88 +78,82 @@ int main(int argc, char **argv) {
                     goto do_exit;
                 }
             }
-            int step = (args.action == ACTION_RULE_ADD && !args.is_whiteout) ? 2 : 1;
+            int step = (args.action == ACTION_RULE_ADD && !(args.flags & NM_FLAG_WHITEOUT)) ? 2 : 1;
             if (!p_count) { exit_code = 0; goto do_exit; }
             if (p_count % step) { print_literal("nm: paths must be supplied in <vpath> <rpath> pairs\n"); goto do_exit; }
 
             const char *cwd = "/";
-            if (needs_cwd && !(cwd = getcwd(workspace.cwd, PATH_MAX)))
-                return nm_error("getcwd", -errno);
-            int target_cmd = (args.action == ACTION_RULE_DEL) ? NM_CMD_DEL_RULE : NM_CMD_ADD_RULE;
+            if (needs_cwd && !(cwd = getcwd(io.cwd, PATH_MAX))) {
+                exit_code = nm_error("getcwd", -errno);
+                goto do_exit;
+            }
 
             exit_code = 0;
-            payload->cmd = target_cmd;
-            payload->arg1 = 0;
-            payload->data_size = 0;
-            unsigned flags = (args.is_whiteout ? NM_FLAG_WHITEOUT : 0) | (args.is_opaque ? NM_FLAG_OPAQUE : 0);
+            io.req.cmd = (args.action == ACTION_RULE_DEL) ? NM_CMD_DEL_RULE : NM_CMD_ADD_RULE;
+            io.req.flags = 0;
+            io.req.in_len = 0;
             for (int i = 0; i + step - 1 < p_count; i += step) {
-                int rc = nm_queue_rule(payload, &args, flags, cwd, argv[i], step == 2 ? argv[i + 1] : NULL);
+                int rc = nm_queue_rule(&io, &args, args.flags, cwd, argv[i], step == 2 ? argv[i + 1] : NULL);
                 exit_code |= rc == -E2BIG ? 3 : rc < 0;
             }
-            exit_code |= nm_flush_rules(payload) < 0;
+            exit_code |= nm_flush_rules(&io) < 0;
             break;
         }
 
         case ACTION_UID_ADD:
         case ACTION_UID_DEL: {
-            if (p_count < 1) goto do_exit;
+            if (p_count < 1 || nm_io_ensure(&io, (unsigned int)p_count * (unsigned int)sizeof(unsigned int)))
+                goto do_exit;
             for (int i = 0; i < p_count; i++) {
                 unsigned int uid = 0;
                 if (nm_parse_uid(argv[i], &uid)) {
                     print_literal("nm: invalid uid value\n");
-                    exit_code = 1;
                     goto do_exit;
                 }
+                memcpy(io.buf + (unsigned int)i * sizeof(uid), &uid, sizeof(uid));
             }
-            payload->cmd = (args.action == ACTION_UID_ADD) ? NM_CMD_ADD_UID : NM_CMD_DEL_UID;
-            exit_code = 0;
-            for (int i = 0; i < p_count; i++) {
-                unsigned int uid = 0;
-                nm_parse_uid(argv[i], &uid);
-                payload->target_uid = uid;
-                exit_code |= (nm_send_payload(payload) < 0);
-            }
+            io.req.cmd = (args.action == ACTION_UID_ADD) ? NM_CMD_ADD_UID : NM_CMD_DEL_UID;
+            io.req.flags = 0;
+            io.req.in_len = (unsigned int)p_count * (unsigned int)sizeof(unsigned int);
+            exit_code = (nm_send_req(&io) < 0);
             break;
         }
 
         case ACTION_BLOCK_ISOLATED_UIDS: {
             if (p_count == 0) {
-                payload->cmd = NM_CMD_GET_ISOLATED_STATE;
-                exit_code = (nm_send_payload(payload) < 0);
-                if (exit_code == 0 && payload->data_size > 0)
-                    print_strn(payload->buffer, payload->data_size);
+                exit_code = (nm_fetch_snapshot(&io, NM_CMD_GET_ISOLATED_STATE) < 0);
+                if (exit_code == 0 && io.req.out_len > 0)
+                    print_strn(io.buf, io.req.out_len);
             } else {
-                payload->cmd = NM_CMD_BLOCK_ISOLATED_UIDS;
+                io.req.cmd = NM_CMD_BLOCK_ISOLATED_UIDS;
+                io.req.in_len = 0;
                 if (strcmp(argv[0], "on") == 0 || strcmp(argv[0], "1") == 0) {
-                    payload->arg1 = 1;
+                    io.req.flags = 1;
                 } else if (strcmp(argv[0], "off") == 0 || strcmp(argv[0], "0") == 0) {
-                    payload->arg1 = 0;
+                    io.req.flags = 0;
                 } else {
                     goto do_exit;
                 }
-                exit_code = (nm_send_payload(payload) < 0);
+                exit_code = (nm_send_req(&io) < 0);
             }
             break;
         }
 
-        case ACTION_CLEAR_ALL: {
-            payload->cmd = NM_CMD_CLEAR_ALL;
-            exit_code = (nm_send_payload(payload) < 0);
-            break;
-        }
-
+        case ACTION_CLEAR_ALL:
         case ACTION_RULE_CLEAR:
         case ACTION_UID_CLEAR: {
-            payload->cmd = (args.action == ACTION_RULE_CLEAR) ? NM_CMD_CLEAR_RULES : NM_CMD_CLEAR_UIDS;
-            exit_code = (nm_send_payload(payload) < 0);
+            io.req.cmd = (args.action == ACTION_CLEAR_ALL) ? NM_CMD_CLEAR_ALL :
+                         (args.action == ACTION_RULE_CLEAR) ? NM_CMD_CLEAR_RULES : NM_CMD_CLEAR_UIDS;
+            io.req.flags = 0;
+            io.req.in_len = 0;
+            exit_code = (nm_send_req(&io) < 0);
             break;
         }
 
         case ACTION_VERSION: {
-            payload->cmd = NM_CMD_GET_VERSION;
-            if (nm_send_payload(payload) == 0) {
-                payload->buffer[payload->data_size++] = '\n';
-                print_strn(payload->buffer, payload->data_size);
+            if (nm_fetch_snapshot(&io, NM_CMD_GET_VERSION) == 0) {
+                print_strn(io.buf, io.req.out_len);
+                print_literal("\n");
                 exit_code = 0;
             }
             break;
@@ -164,77 +161,75 @@ int main(int argc, char **argv) {
 
         case ACTION_RULE_LIST:
         case ACTION_UID_LIST: {
-            struct nm_output output = { workspace.cwd, 0, STDOUT_FILENO };
+            struct nm_output output = { io.cwd, 0, STDOUT_FILENO };
             int is_uids = (args.action == ACTION_UID_LIST);
             if (is_uids) args.is_json = 1;
             if (args.is_json) list_print_literal(&output, "[\n");
             int offset = 2;
 
-            payload->cmd = is_uids ? NM_CMD_GET_UIDS : NM_CMD_GET_LIST;
-            payload->arg1 = 0;
-            do {
-                exit_code = (nm_send_payload(payload) < 0);
-                if (exit_code || payload->data_size == 0) break;
-
-                char *data = payload->buffer;
+            exit_code = (nm_fetch_snapshot(&io, is_uids ? NM_CMD_GET_UIDS : NM_CMD_GET_LIST) < 0);
+            if (!exit_code && io.req.out_len > 0) {
+                char *data = io.buf;
                 unsigned int pos = 0;
-                while (pos < payload->data_size) {
+                while (pos < io.req.out_len) {
                     if (is_uids) {
-                        unsigned int uid = *(unsigned int *)(data + pos);
-                        pos += 4;
+                        unsigned int uid = 0;
+                        if (io.req.out_len - pos < sizeof(uid)) break;
+                        memcpy(&uid, data + pos, sizeof(uid));
+                        pos += sizeof(uid);
                         if (offset == 0) list_print_literal(&output, ",\n");
                         list_print_literal(&output, "  "); list_print_uint(&output, uid);
                         offset = 0;
                     } else {
-                        struct nm_rule_hdr *h = (void *)(data + pos);
-                        unsigned int flags = h->flags, uid = h->uid, uid_end = h->uid_end;
-                        unsigned int deny_start = h->deny_start, deny_end = h->deny_end;
-                        unsigned short vlen = h->v_len, rlen = h->r_len;
-                        pos += sizeof(*h);
+                        struct nm_rule_hdr h;
+                        if (io.req.out_len - pos < sizeof(h)) break;
+                        memcpy(&h, data + pos, sizeof(h));
+                        pos += sizeof(h);
+                        if ((unsigned long long)h.v_len + h.r_len > io.req.out_len - pos) break;
 
-                        char *v = data + pos; pos += vlen;
-                        char *r = data + pos; pos += rlen;
-                        int is_white_flag  = (flags & NM_FLAG_WHITEOUT);
-                        int is_virtual_dir = (flags & NM_FLAG_VIRTUAL_DIR);
-                        int is_opaque      = (flags & NM_FLAG_OPAQUE);
+                        char *v = data + pos; pos += h.v_len;
+                        char *r = data + pos; pos += h.r_len;
+                        int is_white_flag   = (h.flags & NM_FLAG_WHITEOUT);
+                        int is_virtual_dir  = (h.flags & NM_FLAG_VIRTUAL_DIR);
+                        int is_opaque       = (h.flags & NM_FLAG_OPAQUE);
 
                         if (args.is_json) {
                             list_print_literal_offset(&output, ",\n  {\n    \"virtual\": \"", offset); offset = 0;
-                            list_print_json_strn(&output, v, vlen);
+                            list_print_json_strn(&output, v, h.v_len);
                             if (is_white_flag) list_print_literal(&output, "\",\n    \"whiteout\": true");
                             else if (is_virtual_dir) list_print_literal(&output, "\",\n    \"virtual_dir\": true");
                             else {
-                                list_print_literal(&output, "\",\n    \"real\": \""); list_print_json_strn(&output, r, rlen); list_print_literal(&output, "\"");
+                                list_print_literal(&output, "\",\n    \"real\": \""); list_print_json_strn(&output, r, h.r_len); list_print_literal(&output, "\"");
                                 if (is_opaque) list_print_literal(&output, ",\n    \"opaque\": true");
                             }
-                            if (uid || uid_end || deny_start || deny_end) {
-                                if (uid == 0 && uid_end == 0) list_print_literal(&output, ",\n    \"default\": true");
+                            if (h.uid || h.uid_end || h.deny_start || h.deny_end) {
+                                if (h.uid == 0 && h.uid_end == 0) list_print_literal(&output, ",\n    \"default\": true");
                                 else {
-                                    list_print_literal(&output, ",\n    \"uid\": "); list_print_uint(&output, uid);
-                                    list_print_literal(&output, ",\n    \"uid_end\": "); list_print_uint(&output, uid_end);
+                                    list_print_literal(&output, ",\n    \"uid\": "); list_print_uint(&output, h.uid);
+                                    list_print_literal(&output, ",\n    \"uid_end\": "); list_print_uint(&output, h.uid_end);
                                 }
-                                if (deny_start) {
-                                    list_print_literal(&output, ",\n    \"deny_start\": "); list_print_uint(&output, deny_start);
-                                    list_print_literal(&output, ",\n    \"deny_end\": "); list_print_uint(&output, deny_end);
+                                if (h.deny_start) {
+                                    list_print_literal(&output, ",\n    \"deny_start\": "); list_print_uint(&output, h.deny_start);
+                                    list_print_literal(&output, ",\n    \"deny_end\": "); list_print_uint(&output, h.deny_end);
                                 }
                             }
                             list_print_literal(&output, "\n  }");
                         } else {
-                            list_print_strn(&output, v, vlen);
+                            list_print_strn(&output, v, h.v_len);
                             if (is_white_flag) list_print_literal(&output, " (whiteout)");
                             else if (is_virtual_dir) list_print_literal(&output, " (virtual dir)");
                             else {
-                                list_print_literal(&output, " -> "); list_print_strn(&output, r, rlen);
+                                list_print_literal(&output, " -> "); list_print_strn(&output, r, h.r_len);
                                 if (is_opaque) list_print_literal(&output, " (opaque)");
                             }
-                            if (uid || uid_end) {
+                            if (h.uid || h.uid_end) {
                                 list_print_literal(&output, " [UID: ");
-                                if (uid == uid_end) list_print_uint(&output, uid);
-                                else { list_print_uint(&output, uid); list_print_literal(&output, "-"); list_print_uint(&output, uid_end); }
-                                if (deny_start) {
+                                if (h.uid == h.uid_end) list_print_uint(&output, h.uid);
+                                else { list_print_uint(&output, h.uid); list_print_literal(&output, "-"); list_print_uint(&output, h.uid_end); }
+                                if (h.deny_start) {
                                     list_print_literal(&output, " excl ");
-                                    if (deny_start == deny_end) list_print_uint(&output, deny_start);
-                                    else { list_print_uint(&output, deny_start); list_print_literal(&output, "-"); list_print_uint(&output, deny_end); }
+                                    if (h.deny_start == h.deny_end) list_print_uint(&output, h.deny_start);
+                                    else { list_print_uint(&output, h.deny_start); list_print_literal(&output, "-"); list_print_uint(&output, h.deny_end); }
                                 }
                                 list_print_literal(&output, "]");
                             }
@@ -242,7 +237,7 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
-            } while (payload->arg1 != ~0U);
+            }
 
             if (args.is_json) list_print_literal(&output, "\n]\n");
             list_flush(&output);
@@ -264,5 +259,6 @@ int main(int argc, char **argv) {
     }
 
 do_exit:
+    free(io.buf);
     return exit_code;
 }
