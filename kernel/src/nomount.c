@@ -12,26 +12,26 @@
 
 /** UID gating **/
 static bool nm_block_isolated_uids = false;
-static __always_inline bool nm_is_uid_blocked(uid_t target_uid)
+
+static noinline bool nm_uid_array_has(const struct nm_uid_array *arr, uid_t uid)
+{
+    for (int i = 0; i < arr->count; i++)
+        if (arr->uids[i] >= uid) return arr->uids[i] == uid;
+    return false;
+}
+
+static __always_inline bool nm_is_uid_blocked_rcu(uid_t uid)
 {
     struct nm_uid_array *arr;
+    if (unlikely(READ_ONCE(nm_block_isolated_uids)) && (uid % 100000U) >= 90000U) return true;
+    return unlikely((arr = rcu_dereference(nm_uids))) && nm_uid_array_has(arr, uid);
+}
 
-    if (unlikely(READ_ONCE(nm_block_isolated_uids))) {
-        uid_t app_id = target_uid % 100000U;
-        if (app_id >= 90000U && app_id <= 99999U) return true;
-    }
-
-    if (likely(!rcu_access_pointer(nm_uids)))
-        return false;
-
+static __always_inline bool nm_is_uid_blocked(uid_t uid)
+{
+    if (likely(!READ_ONCE(nm_block_isolated_uids) && !rcu_access_pointer(nm_uids))) return false;
     rcu_guard();
-    if ((arr = rcu_dereference(nm_uids)) && nm_uid_bloom_test(arr, target_uid)) {
-        for (int i = 0; i < arr->count; i++) {
-            if (arr->uids[i] == target_uid)
-                return true;
-        }
-    }
-    return false;
+    return nm_is_uid_blocked_rcu(uid);
 }
 
 /** Node and rule lookup **/
@@ -78,21 +78,22 @@ static struct nm_node *nm_find_child(struct nm_node *parent, const char *name, s
 {
     struct nm_child_array *children;
     struct nm_child *entries;
-    u32 hash, bucket, i;
+    u32 tag, hash, bucket, i;
 
     if (!parent || !(children = rcu_dereference_check(parent->children, lockdep_is_held(&nm_mutex))))
         return NULL;
     entries = nm_entries(children);
+    tag = nm_name_tag(name, len);
     if (!children->bucket_slots) {
         for (i = 0; i < children->count; i++)
-            if (nm_child_matches(entries[i].node, name, len))
+            if (entries[i].tag == tag && !memcmp(nm_node_name(entries[i].node), name, len))
                 return entries[i].node;
         return NULL;
     }
     hash = nm_name_hash(name, len);
     bucket = nm_child_bucket(children, hash);
     for (i = children->starts[bucket]; i < children->starts[bucket + 1]; i++)
-        if (entries[i].hash == hash && nm_child_matches(entries[i].node, name, len))
+        if (entries[i].hash == hash && entries[i].tag == tag && !memcmp(nm_node_name(entries[i].node), name, len))
             return entries[i].node;
     return NULL;
 }
@@ -336,7 +337,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct nm_node *node = bound ? bound->node : NULL;
     if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules))
         node = nm_find_child(parent_node, name->name, name->len);
-    if (node && !(uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val))) && (rule = nm_select_rule(node, fsuid))) {
+    if (node && !(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val))) && (rule = nm_select_rule(node, fsuid))) {
         has_rule = true;
         if (rule->flags & NM_FLAG_WHITEOUT)
             whiteout = true;
@@ -628,7 +629,7 @@ static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentr
         has_node = node != NULL;
         if (has_node) {
             uid_t fsuid = current_fsuid().val;
-            if (likely(!nm_is_uid_blocked(fsuid))) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
+            if (likely(!nm_is_uid_blocked_rcu(fsuid))) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
         }
     }
     rcu_read_unlock();
@@ -1075,13 +1076,14 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     uid_t fsuid;
     bool found = false;
 
-    if (unlikely(!info || nm_is_uid_blocked((fsuid = current_fsuid().val))))
-        goto negative_dentry;
-
+    if (unlikely(!info)) goto negative_dentry;
+    fsuid = current_fsuid().val;
     rcu_read_lock();
-    struct nm_node *node = nm_find_child(READ_ONCE(info->node), dentry->d_name.name, dentry->d_name.len);
+    bool blocked = nm_is_uid_blocked_rcu(fsuid);
+    struct nm_node *node = blocked ? NULL : nm_find_child(READ_ONCE(info->node), dentry->d_name.name, dentry->d_name.len);
     if (node) found = nm_resolve_rule_from_node(node, fsuid, &rule_info);
     rcu_read_unlock();
+    if (unlikely(blocked)) goto negative_dentry;
     if (found) return nm_materialize_rule(dir, dentry, &rule_info, flags);
 
     if (info->opaque || !info->r_path.dentry)
@@ -1633,19 +1635,11 @@ static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_
     if (unlikely(!name_len || name_len > NAME_MAX)) return -EINVAL;
     if (nm_find_child(parent, name, name_len)) return -EEXIST;
     child_node->name_len = name_len;
-    struct nm_child child = { .node = child_node, .hash = nm_name_hash(name, name_len) };
+    struct nm_child child = { .node = child_node, .hash = nm_name_hash(name, name_len), .tag = nm_name_tag(name, name_len) };
     child_node->name_hash = (u16)child.hash;
 
     if (!(array = nm_alloc_child_array(count + 1))) return -ENOMEM;
-    if (old && old->bucket_slots && array->bucket_slots == old->bucket_slots) {
-        u32 bucket = nm_child_bucket(array, child.hash), pos = old->starts[bucket + 1];
-        u16 i;
-        for (i = 0; i <= bucket; i++) array->starts[i] = old->starts[i];
-        for (; i < array->bucket_slots; i++) array->starts[i] = old->starts[i] + 1;
-        memcpy(nm_entries(array), nm_entries(old), pos * sizeof(struct nm_child));
-        nm_entries(array)[pos] = child;
-        memcpy(nm_entries(array) + pos + 1, nm_entries(old) + pos, (count - pos) * sizeof(struct nm_child));
-    } else nm_rebuild_children(array, old, child, -1);
+    nm_rebuild_children(array, old, child, -1);
 
     WRITE_ONCE(child_node->parent, parent);
     atomic_inc(&parent->refs);
@@ -1663,25 +1657,17 @@ static struct nm_node *nm_delete_child_locked(struct nm_node *node, bool clear)
     if (!parent) return NULL;
     if (!(old = rcu_dereference_protected(parent->children, lockdep_is_held(&nm_mutex)))) return parent;
     if (!clear) {
-        u32 bucket = 0;
         int pos = 0, end = old->count;
         if (old->bucket_slots) {
-            bucket = nm_child_bucket(old, node->name_hash);
+            u32 bucket = nm_child_bucket(old, node->name_hash);
             pos = old->starts[bucket];
             end = old->starts[bucket + 1];
         }
         for (; pos < end && nm_entries(old)[pos].node != node; pos++) {}
         if (pos == end) return parent;
         if (old->count > 1) {
-            int new_count = old->count - 1;
-            if (!(array = nm_alloc_child_array(new_count))) return ERR_PTR(-ENOMEM);
-            if (array->bucket_slots && array->bucket_slots == old->bucket_slots) {
-                u16 i;
-                for (i = 0; i <= bucket; i++) array->starts[i] = old->starts[i];
-                for (; i < array->bucket_slots; i++) array->starts[i] = old->starts[i] - 1;
-                memcpy(nm_entries(array), nm_entries(old), pos * sizeof(struct nm_child));
-                memcpy(nm_entries(array) + pos, nm_entries(old) + pos + 1, (new_count - pos) * sizeof(struct nm_child));
-            } else nm_rebuild_children(array, old, (struct nm_child){0}, pos);
+            if (!(array = nm_alloc_child_array(old->count - 1))) return ERR_PTR(-ENOMEM);
+            nm_rebuild_children(array, old, (struct nm_child){0}, pos);
         }
     }
     nm_publish_child_view_locked(parent, array);
@@ -2350,19 +2336,18 @@ static int nm_uids_mutate_locked(const u32 *uids, int n, bool add)
         if (!(new_arr = kmalloc(sizeof(*new_arr) + new_count * sizeof(uid_t), GFP_KERNEL)))
             return -ENOMEM;
         new_arr->count = new_count;
-        memset(new_arr->bloom_mask, 0, sizeof(new_arr->bloom_mask));
         int dst = 0;
         for (int i = 0; i < old_count; i++) {
             if (!add && nm_uid_in_list(uids, n, old->uids[i])) continue;
             new_arr->uids[dst++] = old->uids[i];
-            nm_uid_bloom_set(new_arr, old->uids[i]);
         }
         if (add) {
             for (int i = 0; i < n; i++) {
                 if ((old && nm_uid_in_list(old->uids, old_count, uids[i])) || nm_uid_in_list(uids, i, uids[i]))
                     continue;
-                new_arr->uids[dst++] = uids[i];
-                nm_uid_bloom_set(new_arr, uids[i]);
+                int j = dst++;
+                for (; j > 0 && new_arr->uids[j - 1] > uids[i]; j--) new_arr->uids[j] = new_arr->uids[j - 1];
+                new_arr->uids[j] = uids[i];
             }
         }
     }
