@@ -99,6 +99,7 @@ struct nm_inode_info {
 struct nm_child {
     struct nm_node *node;
     u32 hash;
+    u32 tag;
 };
 
 struct nm_child_array {
@@ -156,9 +157,14 @@ static inline struct nm_child *nm_entries(struct nm_child_array *arr)
     return (struct nm_child *)((p + 7) & ~(uintptr_t)7);
 }
 
+static __always_inline u32 nm_name_tag(const char *name, size_t len)
+{
+    return ((u32)(u16)len << 16) | ((u32)(u8)name[0] << 8) | (u8)name[len - 1];
+}
+
 static inline u16 nm_child_slots_for(int count)
 {
-    if (count <= 2)   return 0;
+    if (count <= 6)   return 0;
     if (count <= 16)  return 9;
     if (count <= 64)  return 33;
     if (count <= 256) return 129;
@@ -171,23 +177,11 @@ static inline u32 nm_child_bucket(struct nm_child_array *arr, u32 hash)
     return (hash >> 5) & (arr->bucket_slots - 2);
 }
 
-#define NM_UID_BLOOM_WORDS 16
-
 struct nm_uid_array {
     struct rcu_head rcu;
     int count;
-    u64 bloom_mask[NM_UID_BLOOM_WORDS];
     uid_t uids[];
 };
-
-static __always_inline void nm_uid_bloom_set(struct nm_uid_array *arr, uid_t uid)
-{
-    arr->bloom_mask[(uid >> 6) & (NM_UID_BLOOM_WORDS - 1)] |= 1ULL << (uid & 63);
-}
-static __always_inline bool nm_uid_bloom_test(struct nm_uid_array *arr, uid_t uid)
-{
-    return !!(arr->bloom_mask[(uid >> 6) & (NM_UID_BLOOM_WORDS - 1)] & (1ULL << (uid & 63)));
-}
 
 /*** Operaction Vectors ***/
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
