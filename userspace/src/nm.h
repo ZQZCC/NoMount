@@ -219,13 +219,18 @@ static int nm_path_prefix(const char *path, size_t len, const char *prefix, size
     return n <= len && (n == len || path[n] == '/') && !memcmp(path, prefix, n);
 }
 
-static void nm_catalog_count(struct nm_catalog *cat, const char *virtual, size_t vlen, const char *real, size_t rlen) {
+static int nm_catalog_count(struct nm_catalog *cat, const char *virtual, size_t vlen,
+                            const char *real, size_t rlen, int use_maps) {
     for (int i = 0; i < cat->nmods; i++) {
         struct nm_modinfo *m = &cat->mods[i];
-        if (nm_path_prefix(real, rlen, m->root, strlen(m->root))) {
-            m->count++;
-            continue;
+        if (rlen && nm_path_prefix(real, rlen, m->root, strlen(m->root))) {
+            if (!use_maps) m->count++;
+            return 1;
         }
+    }
+    if (!use_maps) return 0;
+    for (int i = 0; i < cat->nmods; i++) {
+        struct nm_modinfo *m = &cat->mods[i];
         for (int k = 0; k < m->nmaps; k++) {
             struct nm_mapping *mp = &cat->maps[m->first_map + k];
             size_t vl = strlen(mp->vpath);
@@ -237,6 +242,7 @@ static void nm_catalog_count(struct nm_catalog *cat, const char *virtual, size_t
             break;
         }
     }
+    return 0;
 }
 
 struct nm_ancestor {
@@ -796,7 +802,7 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
         if ((rc = nm_check_partition(ctx->path, part)) < 0) return rc;
         if (!rc) continue;
         ctx->has_injectable = 1;
-        if (!ctx->io && !ctx->catalog) continue;
+        if (!ctx->io && !ctx->catalog) return 0;
         rc = nm_path_join(ctx->path + ctx->root_len, sizeof(ctx->path) - ctx->root_len, "", part);
         if (rc) return rc;
         rc = nm_walk_module(ctx, AT_FDCWD, ctx->path, DT_UNKNOWN, NULL);
@@ -848,7 +854,7 @@ static int cmd_module_list(struct nm_io *io, struct nm_args *args) {
         if (mod_id[0] == '.' || !strcmp(mod_id, "nomount")) continue;
         if (args->mod_only && !nm_mod_in_list(mod_id, args->mod_only)) continue;
         char mod_path[PATH_MAX], prop_path[PATH_MAX], name[256];
-        struct nm_walk ctx = { .catalog = io->req.out_len ? &cat : NULL };
+        struct nm_walk ctx = { 0 };
         if ((rc = nm_path_join(mod_path, sizeof(mod_path), modules_dir, mod_id))) break;
         if (e->d_type != DT_DIR) {
             if (e->d_type != DT_UNKNOWN && e->d_type != DT_LNK) continue;
@@ -869,7 +875,6 @@ static int cmd_module_list(struct nm_io *io, struct nm_args *args) {
         if (!skip && errno != ENOENT && errno != ENOTDIR) { rc = -errno; break; }
         int index = nm_catalog_add_module(&cat, mod_id, name, ctx.path, disable, skip);
         if (index < 0) { rc = -ENOMEM; break; }
-        ctx.module_index = index;
         rc = nm_walk_partitions(&ctx, targets);
         if (!rc) rc = ctx.error;
         cat.mods[index].has_injectable = ctx.has_injectable;
@@ -879,16 +884,30 @@ static int cmd_module_list(struct nm_io *io, struct nm_args *args) {
 
     if (!rc && io->req.out_len) {
         char *data = io->buf;
-        unsigned int pos = 0;
-        while (pos + sizeof(struct nm_rule_hdr) <= io->req.out_len) {
-            struct nm_rule_hdr h;
-            memcpy(&h, data + pos, sizeof(h));
-            pos += sizeof(h);
-            if ((unsigned long long)h.v_len + h.r_len > io->req.out_len - pos) break;
-            char *v = data + pos; pos += h.v_len;
-            char *r = data + pos; pos += h.r_len;
-            if (h.v_len >= PATH_MAX || h.r_len >= PATH_MAX) continue;
-            nm_catalog_count(&cat, v, h.v_len, r, h.r_len);
+        for (int pass = 0; pass < 2 && !rc; pass++) {
+            unsigned int pos = 0;
+            int need_walk = 0;
+            while (pos + sizeof(struct nm_rule_hdr) <= io->req.out_len) {
+                struct nm_rule_hdr h;
+                memcpy(&h, data + pos, sizeof(h));
+                pos += sizeof(h);
+                if ((unsigned long long)h.v_len + h.r_len > io->req.out_len - pos) break;
+                char *v = data + pos; pos += h.v_len;
+                char *r = data + pos; pos += h.r_len;
+                if ((h.flags & NM_FLAG_VIRTUAL_DIR) || h.v_len >= PATH_MAX || h.r_len >= PATH_MAX) continue;
+                if (!nm_catalog_count(&cat, v, h.v_len, r, h.r_len, pass)) need_walk = 1;
+            }
+            if (pass || !need_walk) break;
+            for (int i = 0; i < cat.nmods && !rc; i++) {
+                if (!cat.mods[i].has_injectable) continue;
+                size_t rlen = strlen(cat.mods[i].root);
+                struct nm_walk ctx = { .catalog = &cat, .module_index = i, .root_len = rlen };
+                memcpy(ctx.path, cat.mods[i].root, rlen + 1);
+                cat.mods[i].first_map = cat.nmaps;
+                rc = nm_walk_partitions(&ctx, targets);
+                if (!rc) rc = ctx.error;
+            }
+            if (!cat.nmaps) break;
         }
     }
     if (rc) goto skip_list;
