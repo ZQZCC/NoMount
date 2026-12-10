@@ -314,15 +314,15 @@ slow_lookup:
 static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags)
 {
     struct nm_node *parent_node = NULL;
-    const struct dentry_operations *orig_dops = NULL;
     struct inode *inode = READ_ONCE(dentry->d_inode);
+    bool virtual = inode && nm_inode_is_virtual(inode);
     struct nm_dir_ops *iop = NULL;
     struct nm_rule *rule;
     bool has_rule = false, match_rule = false, uid_blocked = false;
     uid_t fsuid;
 
     if (unlikely(!parent_inode)) return 1;
-    if ((flags & LOOKUP_RENAME_TARGET) && inode && nm_inode_is_virtual(inode))
+    if ((flags & LOOKUP_RENAME_TARGET) && virtual)
         return (flags & LOOKUP_RCU) ? -ECHILD : -EPERM;
 
     rcu_read_lock();
@@ -334,7 +334,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         parent_node = rcu_dereference(iop->node);
     }
 
-    struct nm_inode_info *bound = inode && nm_inode_is_virtual(inode) ? rcu_dereference(inode->i_private) : NULL;
+    struct nm_inode_info *bound = virtual ? rcu_dereference(inode->i_private) : NULL;
     struct nm_node *node = bound ? bound->node : NULL;
     if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules))
         node = nm_find_child(parent_node, name->name, name->len);
@@ -342,7 +342,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         has_rule = true;
         if (rule->flags & NM_FLAG_WHITEOUT)
             match_rule = !inode;
-        else if (inode && nm_inode_is_virtual(inode)) {
+        else if (virtual) {
             if (rule->flags & NM_FLAG_IS_DIR)
                 match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
             else
@@ -350,22 +350,17 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         }
     }
 
-    if (!has_rule) orig_dops = nm_get_orig_dops(iop);
+    if (!has_rule && !virtual) {
+        const struct dentry_operations *orig = iop && READ_ONCE(dentry->d_op) == &iop->fake_dops ? nm_get_orig_dops(iop) : NULL;
+        rcu_read_unlock();
+        return nm_call_orig_revalidate(orig, parent_inode, name, dentry, flags);
+    }
     rcu_read_unlock();
 
     if (match_rule) return 1;
-    if (!has_rule && inode && nm_inode_is_virtual(inode)) {
-        struct nm_inode_info *info = READ_ONCE(inode->i_private);
-        if (info && info->backing_child) {
-            if (uid_blocked || (!node && nm_is_uid_blocked(current_fsuid().val)))
-                return nm_drop_dentry(dentry, flags);
-            return nm_revalidate_backing_child(parent_inode, inode, name, dentry, info, flags);
-        }
-    }
-
-    if (has_rule || (!uid_blocked && nm_is_our_dops(iop, READ_ONCE(dentry->d_op))) || (inode && nm_inode_is_virtual(inode)))
-        return nm_drop_dentry(dentry, flags);
-    return nm_call_orig_revalidate(orig_dops, parent_inode, name, dentry, flags);
+    if (!has_rule && bound && bound->backing_child && !uid_blocked && (node || !nm_is_uid_blocked(current_fsuid().val)))
+        return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
+    return nm_drop_dentry(dentry, flags);
 }
 
 
@@ -1594,7 +1589,13 @@ static void nm_publish_child_view_locked(struct nm_node *node, struct nm_child_a
     if (old) kfree_rcu(old, rcu);
 }
 
-static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_node, const char *name, size_t name_len)
+static void nm_drop_child_dentry(struct dentry *dir, const char *name, size_t len)
+{
+    struct dentry *d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(name, len));
+    if (d) { d_drop(d); dput(d); }
+}
+
+static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_node, const char *name, size_t name_len, const struct path *path)
 {
     struct nm_child_array *array, *old = rcu_dereference_protected(parent->children, lockdep_is_held(&nm_mutex));
     int count = old ? old->count : 0;
@@ -1613,6 +1614,14 @@ static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_
     if (nm_rules_need_readdir(child_node, rcu_dereference_protected(child_node->rules, lockdep_is_held(&nm_mutex))))
         WRITE_ONCE(parent->readdir_count, parent->readdir_count + 1);
     nm_publish_child_view_locked(parent, array);
+    if (path) {
+        if (!parent->pinned_path.dentry && (!rcu_access_pointer(parent->rules) ||
+            (nm_is_pseudo_fs(path->dentry->d_sb) && !nm_inode_is_virtual(d_inode(path->dentry))))) {
+            parent->pinned_path = *path;
+            path_get(path);
+        }
+        nm_drop_child_dentry(path->dentry, name, name_len);
+    }
     return 0;
 }
 
@@ -1685,6 +1694,8 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
 
     if (parent && !before && after) WRITE_ONCE(parent->readdir_count, parent->readdir_count + 1);
     rcu_assign_pointer(node->rules, array);
+    if (parent && parent->pinned_path.dentry && nm_is_pseudo_fs(parent->pinned_path.dentry->d_sb))
+        nm_drop_child_dentry(parent->pinned_path.dentry, nm_node_name(node), node->name_len);
     if (parent && before && !after) WRITE_ONCE(parent->readdir_count, parent->readdir_count - 1);
     if (old && old != &nm_virtual_parent_rules) nm_retire_array_locked(old);
 }
@@ -1739,12 +1750,6 @@ static int nm_unlink_branch_locked(struct nm_node *node, bool keep_anchor)
         node = parent;
      }
     return 0;
-}
-
-static void nm_drop_child_dentry(struct dentry *dir, const char *name, size_t len)
-{
-    struct dentry *d = nm_hash_and_lookup(dir, &(struct qstr)QSTR_INIT(name, len));
-    if (d) { d_drop(d); dput(d); }
 }
 
 static int nm_open_native_dir(const char *path, struct path *out)
@@ -1930,9 +1935,8 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             if (!prules) {
                 if (!parent->pinned_path.dentry) { err = -ENOENT; break; }
                 nm_prepare_native_file(child, parent, &parent->pinned_path, name);
-                if (!(err = nm_hijack_dir_ops(parent, d_backing_inode(parent->pinned_path.dentry))) &&
-                    !(err = nm_inject_child_locked(parent, child, name, name_len)))
-                    nm_drop_child_dentry(parent->pinned_path.dentry, name, name_len);
+                if (!(err = nm_hijack_dir_ops(parent, d_backing_inode(parent->pinned_path.dentry))))
+                    err = nm_inject_child_locked(parent, child, name, name_len, &parent->pinned_path);
                 break;
             }
 
@@ -1950,8 +1954,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                 break;
             }
 
-            if (!(err = nm_inject_child_locked(parent, child, name, name_len)) && have_anchor)
-                nm_drop_child_dentry(anchor.dentry, name, name_len);
+            err = nm_inject_child_locked(parent, child, name, name_len, have_anchor ? &anchor : NULL);
             if (have_anchor) path_put(&anchor);
             break;
         }
@@ -1994,14 +1997,8 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                 nm_prepare_native_file(child, anchor, &path, name);
                 err = nm_hijack_dir_ops(anchor, inode);
             }
-            if (!err && !(err = nm_inject_child_locked(anchor, child, name, name_len))) {
-                if (anchor_fresh) {
-                    anchor->pinned_path = path;
-                    path_get(&anchor->pinned_path);
-                    hash_add(nm_nodes_ht, &anchor->ht_node, anchor->path_hash);
-                }
-                nm_drop_child_dentry(path.dentry, name, name_len);
-            }
+            if (!err && !(err = nm_inject_child_locked(anchor, child, name, name_len, &path)) && anchor_fresh)
+                hash_add(nm_nodes_ht, &anchor->ht_node, anchor->path_hash);
             if (anchor && (!anchor_fresh || err)) nm_node_put(anchor);
             path_put(&path);
             break;
@@ -2012,7 +2009,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
         RCU_INIT_POINTER(parent->rules, &nm_virtual_parent_rules);
 
         hlist_add_head(&parent->ht_node, &pending);
-        err = nm_inject_child_locked(parent, child, name, name_len);
+        err = nm_inject_child_locked(parent, child, name, name_len, NULL);
         if (err) break;
         child = parent;
         len = parent_len;
