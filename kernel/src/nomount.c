@@ -318,7 +318,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct inode *inode = READ_ONCE(dentry->d_inode);
     struct nm_dir_ops *iop = NULL;
     struct nm_rule *rule;
-    bool has_rule = false, whiteout = false, match_rule = false, uid_blocked = false;
+    bool has_rule = false, match_rule = false, uid_blocked = false;
     uid_t fsuid;
 
     if (unlikely(!parent_inode)) return 1;
@@ -341,7 +341,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     if (node && !(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val))) && (rule = nm_select_rule(node, fsuid))) {
         has_rule = true;
         if (rule->flags & NM_FLAG_WHITEOUT)
-            whiteout = true;
+            match_rule = !inode;
         else if (inode && nm_inode_is_virtual(inode)) {
             if (rule->flags & NM_FLAG_IS_DIR)
                 match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
@@ -353,7 +353,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     if (!has_rule) orig_dops = nm_get_orig_dops(iop);
     rcu_read_unlock();
 
-    if ((whiteout && !inode) || match_rule) return 1;
+    if (match_rule) return 1;
     if (!has_rule && inode && nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = READ_ONCE(inode->i_private);
         if (info && info->backing_child) {
@@ -391,7 +391,6 @@ static int nm_rebind_path(struct nm_rule_info *rule_info)
     if (!nm_backing_gone(dentry)) return 0;
 
     if (old_inode) mode = old_inode->i_mode & S_IFMT;
-    else if (rule_info->flags & NM_FLAG_WHITEOUT) return -ENOENT;
     else if (rule_info->flags & NM_FLAG_IS_DIR) mode = S_IFDIR;
     else mode = S_IFREG;
 
@@ -460,8 +459,7 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
     goto out;
 
 negative_dentry:
-    nm_hijack_dentry_ops(dir, dentry, true);
-    d_add(dentry, NULL);
+    d_drop(dentry);
     res = NULL;
 out:
     nm_node_put(rule_info->node);
@@ -1088,8 +1086,7 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     }
 
 negative_dentry:
-    nm_hijack_dentry_ops(dir, dentry, true);
-    d_add(dentry, NULL);
+    d_drop(dentry);
     return NULL;
 }
 
