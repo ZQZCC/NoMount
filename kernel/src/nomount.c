@@ -429,13 +429,14 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
 {
     struct nm_inode_info probe, *info = NULL;
     struct inode *inode;
-    struct dentry *res = ERR_PTR(rule_info->backing_child ? -ENOMEM : -ENODATA);
+    struct dentry *res = ERR_PTR(-ENOMEM);
 
     if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;
     if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }
     if (rule_info->r_path.dentry) {
         int err = nm_rebind_path(rule_info);
-        if (err) goto negative_dentry;
+        if (err == -ENOENT) goto negative_dentry;
+        if (err) { res = ERR_PTR(err); goto out; }
     }
 
     probe = (struct nm_inode_info){
