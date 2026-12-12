@@ -604,17 +604,19 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
     if (rc && !ctx->error) ctx->error = rc;
 }
 
-static DIR *nm_open_dir(int parent, const char *name) {
+static int nm_open_dir(int parent, const char *name, DIR **dir) {
     int fd = openat(parent, name, O_RDONLY | O_DIRECTORY);
-    if (fd < 0) return NULL;
-    DIR *d = fdopendir(fd);
-    if (!d) { int saved = errno; close(fd); errno = saved; }
-    return d;
+    if (fd < 0) return -errno;
+    if ((*dir = fdopendir(fd))) return fd;
+    int err = -errno;
+    close(fd);
+    return err;
 }
 
 static int nm_dir_has_content(int parent, const char *name) {
-    DIR *d = nm_open_dir(parent, name);
-    if (!d) return -errno;
+    DIR *d;
+    int fd = nm_open_dir(parent, name, &d);
+    if (fd < 0) return fd;
     int result = 0;
     for (;;) {
         errno = 0;
@@ -625,10 +627,10 @@ static int nm_dir_has_content(int parent, const char *name) {
         unsigned char type = e->d_type;
         if (type == DT_UNKNOWN) {
             struct stat st;
-            if (fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) { result = -errno; break; }
+            if (fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW)) { result = -errno; break; }
             type = st.st_mode >> 12;
         }
-        if (type == DT_DIR && (result = nm_dir_has_content(dirfd(d), e->d_name))) break;
+        if (type == DT_DIR && (result = nm_dir_has_content(fd, e->d_name))) break;
     }
     closedir(d);
     return result;
@@ -762,14 +764,15 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         else if (type == DT_REG && !ctx->catalog) nm_emit(ctx, 0);
         return 0;
     }
-    DIR *d = nm_open_dir(parent_fd, name);
-    if (!d) return -errno;
-    if (fstat(dirfd(d), &st)) { rc = -errno; goto done; }
+    DIR *d;
+    int fd = nm_open_dir(parent_fd, name, &d);
+    if (fd < 0) return fd;
+    if (fstat(fd, &st)) { rc = -errno; goto done; }
     struct nm_ancestor here = { parent, st.st_dev, st.st_ino };
     for (const struct nm_ancestor *a = parent; a; a = a->parent)
         if (a->dev == here.dev && a->ino == here.ino) { rc = -ELOOP; goto done; }
     unsigned cmd = ctx->io ? ctx->io->req.cmd : NM_CMD_UNSPEC;
-    int flags = nm_directory_rule(dirfd(d), cmd != NM_CMD_DEL_RULE);
+    int flags = nm_directory_rule(fd, cmd != NM_CMD_DEL_RULE);
     if (flags < 0) { rc = flags; goto done; }
     if (flags) nm_emit(ctx, flags);
     if (flags == NM_FLAG_WHITEOUT && cmd != NM_CMD_DEL_RULE) goto done;
@@ -782,7 +785,7 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         if (e->d_type == DT_REG && ctx->catalog) continue;
         rc = nm_path_join(ctx->path + len, sizeof(ctx->path) - len, "", e->d_name);
         if (rc) break;
-        rc = nm_walk_module(ctx, dirfd(d), e->d_name, e->d_type, &here);
+        rc = nm_walk_module(ctx, fd, e->d_name, e->d_type, &here);
         if (rc == -ELOOP) {
             nm_warn_loop(ctx->path);
             rc = 0;

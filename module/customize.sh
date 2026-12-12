@@ -79,8 +79,9 @@ load_ko_for_kernel() {
 }
 
 OLD_MODPATH="/data/adb/modules/nomount"
-KVER=$(uname -r | cut -d'.' -f1,2)
-AKVER=$(uname -r | grep -oE 'android[0-9]+')
+KREL=$(uname -r)
+KVER=${KREL%."${KREL#*.*.}"}
+AKVER=$(printf '%s\n' "$KREL" | grep -oE 'android[0-9]+')
 
 if [ -n "$AKVER" ]; then
   ui_print "- Detected Kernel: $KVER ($AKVER branch)"
