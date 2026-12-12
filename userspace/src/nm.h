@@ -178,7 +178,6 @@ static int nm_catalog_add_module(struct nm_catalog *cat, const char *mod_id, con
     if (!m->mod_id || !m->name || !m->root) return -ENOMEM;
     m->disable = disable;
     m->skip = skip;
-    m->first_map = cat->nmaps;
     return cat->nmods++;
 }
 
@@ -219,16 +218,20 @@ static int nm_path_prefix(const char *path, size_t len, const char *prefix, size
     return n <= len && (n == len || path[n] == '/') && !memcmp(path, prefix, n);
 }
 
-static int nm_catalog_count(struct nm_catalog *cat, const char *virtual, size_t vlen,
-                            const char *real, size_t rlen, int use_maps) {
+static int nm_count_direct(struct nm_catalog *cat, const char *real, size_t rlen) {
+    if (!rlen) return 0;
     for (int i = 0; i < cat->nmods; i++) {
         struct nm_modinfo *m = &cat->mods[i];
-        if (rlen && nm_path_prefix(real, rlen, m->root, strlen(m->root))) {
-            if (!use_maps) m->count++;
+        if (nm_path_prefix(real, rlen, m->root, strlen(m->root))) {
+            m->count++;
             return 1;
         }
     }
-    if (!use_maps) return 0;
+    return 0;
+}
+
+static void nm_count_mapped(struct nm_catalog *cat, const char *virtual, size_t vlen,
+                            const char *real, size_t rlen) {
     for (int i = 0; i < cat->nmods; i++) {
         struct nm_modinfo *m = &cat->mods[i];
         for (int k = 0; k < m->nmaps; k++) {
@@ -242,7 +245,6 @@ static int nm_catalog_count(struct nm_catalog *cat, const char *virtual, size_t 
             break;
         }
     }
-    return 0;
 }
 
 struct nm_ancestor {
@@ -882,35 +884,32 @@ static int cmd_module_list(struct nm_io *io, struct nm_args *args) {
     }
     closedir(d);
 
-    if (!rc && io->req.out_len) {
-        char *data = io->buf;
-        for (int pass = 0; pass < 2 && !rc; pass++) {
-            unsigned int pos = 0;
-            int need_walk = 0;
-            while (pos + sizeof(struct nm_rule_hdr) <= io->req.out_len) {
-                struct nm_rule_hdr h;
-                memcpy(&h, data + pos, sizeof(h));
-                pos += sizeof(h);
-                if ((unsigned long long)h.v_len + h.r_len > io->req.out_len - pos) break;
-                char *v = data + pos; pos += h.v_len;
-                char *r = data + pos; pos += h.r_len;
-                if ((h.flags & NM_FLAG_VIRTUAL_DIR) || h.v_len >= PATH_MAX || h.r_len >= PATH_MAX) continue;
-                if (!nm_catalog_count(&cat, v, h.v_len, r, h.r_len, pass)) need_walk = 1;
-            }
-            if (pass || !need_walk) break;
-            for (int i = 0; i < cat.nmods && !rc; i++) {
-                if (!cat.mods[i].has_injectable) continue;
-                size_t rlen = strlen(cat.mods[i].root);
-                struct nm_walk ctx = { .catalog = &cat, .module_index = i, .root_len = rlen };
-                memcpy(ctx.path, cat.mods[i].root, rlen + 1);
-                cat.mods[i].first_map = cat.nmaps;
+    if (rc) goto skip_list;
+    unsigned int pos = 0;
+    while (pos + sizeof(struct nm_rule_hdr) <= io->req.out_len) {
+        struct nm_rule_hdr h;
+        memcpy(&h, io->buf + pos, sizeof(h));
+        pos += sizeof(h);
+        if ((unsigned long long)h.v_len + h.r_len > io->req.out_len - pos) break;
+        const char *v = io->buf + pos, *r = v + h.v_len;
+        pos += h.v_len + h.r_len;
+        if ((h.flags & NM_FLAG_VIRTUAL_DIR) || h.v_len >= PATH_MAX || h.r_len >= PATH_MAX) continue;
+        if (nm_count_direct(&cat, r, h.r_len)) continue;
+        if (targets) {
+            for (int i = 0; i < cat.nmods; i++) {
+                struct nm_modinfo *m = &cat.mods[i];
+                if (!m->has_injectable) continue;
+                struct nm_walk ctx = { .catalog = &cat, .module_index = i, .root_len = strlen(m->root) };
+                memcpy(ctx.path, m->root, ctx.root_len + 1);
+                m->first_map = cat.nmaps;
                 rc = nm_walk_partitions(&ctx, targets);
                 if (!rc) rc = ctx.error;
+                if (rc) goto skip_list;
             }
-            if (!cat.nmaps) break;
+            targets = NULL;
         }
+        if (cat.nmaps) nm_count_mapped(&cat, v, h.v_len, r, h.r_len);
     }
-    if (rc) goto skip_list;
 
     list_print_literal(&out, "{\n  \"mods\": [");
     for (int i = 0; i < cat.nmods; i++) {
