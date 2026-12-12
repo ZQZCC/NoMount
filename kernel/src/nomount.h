@@ -118,6 +118,7 @@ struct nm_rule {
     unsigned int deny_start;
     unsigned int deny_end;
     u16 flags;
+    u8 dtype;
 };
 
 struct nm_rule_array {

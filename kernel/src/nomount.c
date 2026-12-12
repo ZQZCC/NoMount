@@ -477,7 +477,7 @@ struct nm_proxy_ctx {
 
 static bool nm_rule_needs_readdir(struct nm_node *node, struct nm_rule *rule)
 {
-    return !(node->flags & NM_NODE_NATIVE_FILE) || rule->flags || !S_ISREG(d_backing_inode(rule->r_path.dentry)->i_mode);
+    return !(node->flags & NM_NODE_NATIVE_FILE) || rule->dtype != DT_REG;
 }
 
 static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, int namelen, loff_t offset, u64 ino, unsigned int d_type)
@@ -554,11 +554,10 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
 			cur_frag = nm_child_frag(nm_entries(array)[id].hash);
 			has_more = true;
 			if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && (!native_view || nm_rule_needs_readdir(node, rule))) {
-				struct inode *r_inode = rule->r_path.dentry ? d_backing_inode(rule->r_path.dentry) : NULL;
 				name_len = node->name_len;
 				memcpy(name_buf, nm_node_name(node), name_len);
 				v_ino = node->v_ino;
-				d_type = r_inode ? nm_mode_to_dtype(r_inode->i_mode) : DT_DIR;
+				d_type = rule->flags & NM_FLAG_IS_DIR ? DT_DIR : rule->dtype;
 				do_emit = true;
 			}
 			if (id + 1 < (u32)array->count) next_frag = nm_child_frag(nm_entries(array)[id + 1].hash);
@@ -1883,7 +1882,8 @@ static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsi
             path_put(&out->r_path);
             return err;
         }
-        if (S_ISDIR(inode->i_mode)) out->flags |= NM_FLAG_IS_DIR;
+        out->dtype = nm_mode_to_dtype(inode->i_mode);
+        if (out->dtype == DT_DIR) out->flags |= NM_FLAG_IS_DIR;
     }
     return 0;
 }
@@ -1904,7 +1904,7 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     struct nm_rule *rule = &rules->rules[0];
     struct path path;
 
-    if (rcu_access_pointer(parent_node->rules) || rule->flags || !S_ISREG(d_backing_inode(rule->r_path.dentry)->i_mode)) return;
+    if (rcu_access_pointer(parent_node->rules) || rule->dtype != DT_REG) return;
     if (vfs_path_lookup(parent->dentry, parent->mnt, name, 0, &path)) return;
     struct inode *inode = d_backing_inode(path.dentry);
     if (path.dentry->d_parent == parent->dentry && S_ISREG(inode->i_mode) && inode->i_nlink == 1) {
