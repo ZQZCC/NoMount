@@ -39,6 +39,7 @@
 /* node flags */
 #define NM_NODE_NATIVE_FILE (1 << 0)
 #define NM_NODE_HAS_ANCHOR  (1 << 1)
+#define NM_NODE_NATIVE_ABSENT (1 << 2)
 
 /* logs */
 #ifdef DEBUG
@@ -134,7 +135,7 @@ struct nm_node {
     struct nm_node *parent;
     struct path pinned_path;
     unsigned long v_ino;
-    int readdir_count;
+    int readdir_count, filter_count;
     u32 path_hash;
     u16 path_len;
     u16 name_len;

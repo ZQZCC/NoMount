@@ -485,7 +485,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     struct dir_context *orig_ctx = proxy->orig_ctx;
     NM_ACTOR_RET ret;
 
-    if (likely(namelen > 0)) {
+    if (proxy->dir_node && likely(namelen > 0)) {
         rcu_guard();
         struct nm_node *node = nm_find_child(proxy->dir_node, name, namelen);
         struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
@@ -537,8 +537,8 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
 		}
 	}
 
+	char name_buf[NAME_MAX + 1];
 	for (u32 id = index; ; id++) {
-		char name_buf[NAME_MAX + 1];
 		int name_len = 0;
 		unsigned long v_ino = 0;
 		unsigned char d_type = 0;
@@ -592,7 +592,8 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
 
     struct nm_proxy_ctx proxy_ctx = {
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
-        .dir_node = dir_node, .fsuid = fsuid, .native_view = native_view,
+        .dir_node = native_view && !READ_ONCE(dir_node->filter_count) ? NULL : dir_node,
+        .fsuid = fsuid, .native_view = native_view,
     };
     res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     ctx->pos = proxy_ctx.ctx.pos;
@@ -1567,6 +1568,13 @@ static bool nm_rules_need_readdir(struct nm_node *node, struct nm_rule_array *ru
     return false;
 }
 
+static void nm_adjust_readdir_counts(struct nm_node *parent, struct nm_node *node, int delta)
+{
+    if (!(node->flags & NM_NODE_NATIVE_ABSENT))
+        WRITE_ONCE(parent->filter_count, parent->filter_count + delta);
+    WRITE_ONCE(parent->readdir_count, parent->readdir_count + delta);
+}
+
 static void nm_put_pinned_path_locked(struct nm_node *node)
 {
     if (node->pinned_path.dentry) {
@@ -1582,6 +1590,7 @@ static void nm_publish_child_view_locked(struct nm_node *node, struct nm_child_a
     rcu_assign_pointer(node->children, children);
     if (!children) {
         WRITE_ONCE(node->readdir_count, 0);
+        WRITE_ONCE(node->filter_count, 0);
         nm_put_pinned_path_locked(node);
     }
     if (old) kfree_rcu(old, rcu);
@@ -1610,7 +1619,7 @@ static int nm_inject_child_locked(struct nm_node *parent, struct nm_node *child_
     WRITE_ONCE(child_node->parent, parent);
     atomic_inc(&parent->refs);
     if (nm_rules_need_readdir(child_node, rcu_dereference_protected(child_node->rules, lockdep_is_held(&nm_mutex))))
-        WRITE_ONCE(parent->readdir_count, parent->readdir_count + 1);
+        nm_adjust_readdir_counts(parent, child_node, 1);
     nm_publish_child_view_locked(parent, array);
     if (path) {
         if (!parent->pinned_path.dentry && (!rcu_access_pointer(parent->rules) ||
@@ -1646,7 +1655,7 @@ static struct nm_node *nm_delete_child_locked(struct nm_node *node, bool clear)
     }
     nm_publish_child_view_locked(parent, array);
     if (array && nm_rules_need_readdir(node, rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex))))
-        WRITE_ONCE(parent->readdir_count, parent->readdir_count - 1);
+        nm_adjust_readdir_counts(parent, node, -1);
     return parent;
 }
 
@@ -1690,11 +1699,11 @@ static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *
     bool before = nm_rules_need_readdir(node, old);
     bool after = nm_rules_need_readdir(node, array);
 
-    if (parent && !before && after) WRITE_ONCE(parent->readdir_count, parent->readdir_count + 1);
+    if (parent && !before && after) nm_adjust_readdir_counts(parent, node, 1);
     rcu_assign_pointer(node->rules, array);
     if (parent && parent->pinned_path.dentry && nm_is_pseudo_fs(parent->pinned_path.dentry->d_sb))
         nm_drop_child_dentry(parent->pinned_path.dentry, nm_node_name(node), node->name_len);
-    if (parent && before && !after) WRITE_ONCE(parent->readdir_count, parent->readdir_count - 1);
+    if (parent && before && !after) nm_adjust_readdir_counts(parent, node, -1);
     if (old && old != &nm_virtual_parent_rules) nm_retire_array_locked(old);
 }
 
@@ -1904,7 +1913,11 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     struct path path;
 
     if (rcu_access_pointer(parent_node->rules) || rule->dtype != DT_REG) return;
-    if (vfs_path_lookup(parent->dentry, parent->mnt, name, 0, &path)) return;
+    int err = vfs_path_lookup(parent->dentry, parent->mnt, name, 0, &path);
+    if (err) {
+        if (native && err == -ENOENT) node->flags |= NM_NODE_NATIVE_ABSENT;
+        return;
+    }
     struct inode *inode = d_backing_inode(path.dentry);
     if (path.dentry->d_parent == parent->dentry && S_ISREG(inode->i_mode) && inode->i_nlink == 1) {
         node->v_ino = inode->i_ino;
