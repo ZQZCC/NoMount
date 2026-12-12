@@ -36,8 +36,7 @@ if [ -f "$NOMOUNT_DATA/.exclusion_list.json" ]; then
 fi
 
 klog "Injection started"
-status=0
-
+set --
 for mod_path in "$MODULES_DIR"/*; do
     [ -d "$mod_path" ] || continue
     mod_name="${mod_path##*/}"
@@ -48,15 +47,15 @@ for mod_path in "$MODULES_DIR"/*; do
         continue
     fi
 
-    klog "loading module $mod_name"
-    "$MODDIR/bin/nm" module load "$mod_path" || status=1
+    klog "queued module $mod_name"
+    set -- "$@" "$mod_path"
 done
 
-if [ "$status" -eq 0 ]; then
-    klog "Injection completed"
-    sed -i "s|^description=.*|description=$BASE_DESC|" "$PROP_FILE"
-else
+if [ "$#" -gt 0 ] && ! "$LOADER" module load "$@"; then
     klogerr "Injection completed with errors."
+    exit 1
 fi
 
-exit "$status"
+klog "Injection completed"
+sed -i "s|^description=.*|description=$BASE_DESC|" "$PROP_FILE"
+exit 0

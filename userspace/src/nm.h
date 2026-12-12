@@ -109,7 +109,7 @@ struct nm_args {
     unsigned int target_uid_end;
     unsigned int deny_start;
     unsigned int deny_end;
-    const char *mod_path;
+    int mod_count;
     const char *mod_targets;     /* space-separated, NULL = default */
     const char *mod_only;        /* comma-separated, NULL = all */
 };
@@ -327,7 +327,7 @@ static noinline void parse_arguments(long argc, char **argv, struct nm_args *par
             if (!strncmp(a, "--targets=", 10)) parsed_args->mod_targets = a + 10;
             else if (!strncmp(a, "--only=", 7)) parsed_args->mod_only = a + 7;
             else if (strcmp(a, "--json") == 0) parsed_args->is_json = 1;
-            else if (!parsed_args->mod_path) parsed_args->mod_path = a;
+            else argv[parsed_args->mod_count++] = argv[i];
         }
     } else if (strcmp(c1, "version") == 0 || strcmp(c1, "v") == 0 || strcmp(c1, "-v") == 0) {
         parsed_args->action = ACTION_VERSION;
@@ -827,26 +827,30 @@ static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
 
 /* --- module load / unload --- */
 
-static int cmd_module_load_or_unload(struct nm_io *io, struct nm_args *args, int is_load) {
-    struct nm_walk ctx = { .io = io };
-    int rc = 0;
-    if (!args->mod_path) rc = -EINVAL;
-    else if (!realpath(args->mod_path, ctx.path)) rc = -errno;
-    else if ((rc = nm_dir_exists(ctx.path)) > 0) {
-        ctx.root_len = strlen(ctx.path);
-        ctx.normalize = args->mod_targets || ctx.root_len == 1;
-        io->req.cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
-        io->req.flags = 0;
-        io->req.in_len = 0;
-        rc = nm_walk_partitions(&ctx, args->mod_targets ? args->mod_targets : NM_DEFAULT_TARGETS);
-        if (!rc) rc = nm_flush_rules(io);
-        if (!rc) rc = ctx.error;
-    } else if (!rc) rc = -ENOTDIR;
-    if (rc) nm_error(is_load ? "module load" : "module unload", rc);
+static int cmd_module_load_or_unload(struct nm_io *io, const struct nm_args *args, char **paths) {
+    int is_load = args->action == ACTION_MODULE_LOAD;
+    const char *action = is_load ? "module load" : "module unload";
+    int failed = 0;
+    if (!args->mod_count) failed = nm_error(action, -EINVAL);
+    io->req.cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
+    for (int i = 0; i < args->mod_count; i++) {
+        struct nm_walk ctx = { .io = io };
+        int rc;
+        if (!realpath(paths[i], ctx.path)) rc = -errno;
+        else if ((rc = nm_dir_exists(ctx.path)) > 0) {
+            ctx.root_len = strlen(ctx.path);
+            ctx.normalize = args->mod_targets || ctx.root_len == 1;
+            io->req.in_len = 0;
+            rc = nm_walk_partitions(&ctx, args->mod_targets ? args->mod_targets : NM_DEFAULT_TARGETS);
+            if (!rc) rc = nm_flush_rules(io);
+            if (!rc) rc = ctx.error;
+        } else if (!rc) rc = -ENOTDIR;
+        if (rc) failed = nm_error(args->mod_count == 1 ? action : paths[i], rc);
+    }
     const char *status = is_load ? "nm_load_status=" : "nm_unload_status=";
     write_strn(STDERR_FILENO, status, strlen(status));
-    write_strn(STDERR_FILENO, rc ? "1\n" : "0\n", 2);
-    return rc != 0;
+    write_strn(STDERR_FILENO, failed ? "1\n" : "0\n", 2);
+    return failed;
 }
 
 /* --- module listing iteration --- */

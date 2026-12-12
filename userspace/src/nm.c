@@ -21,7 +21,7 @@ int main(int argc, char **argv) {
         goto do_exit;
     }
     if (args.action == ACTION_MODULE_LOAD || args.action == ACTION_MODULE_UNLOAD) {
-        exit_code = cmd_module_load_or_unload(&io, &args, args.action == ACTION_MODULE_LOAD);
+        exit_code = cmd_module_load_or_unload(&io, &args, argv);
         goto do_exit;
     }
 
@@ -250,7 +250,7 @@ int main(int argc, char **argv) {
                 "usage: nm <cmd>\n"
                 "  rule add [--whiteout|--opaque] [--uid u|--uid-range a-b|all] [--uid-excluded c-d] <vpath> [rpath]\n"
                 "  rule del [same uid opts] <vpath> | rule list [--json] | rule clear\n"
-                "  module load|unload <dir> [--targets=...] | module list [--json] [--only=...]\n"
+                "  module load|unload <dir>... [--targets=...] | module list [--json] [--only=...]\n"
                 "  uid add|del <uid>... | uid list | uid clear | uid block_isolated [on|off]\n"
                 "  clear [all|rules|uid] | version\n"
             );
