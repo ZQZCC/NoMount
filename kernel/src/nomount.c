@@ -2491,7 +2491,10 @@ static struct key_type nm_key_type = {
 
 static int __init nomount_init(void)
 {
-    int ret = register_key_type(&nm_key_type);
+    int ret;
+
+    get_random_bytes(&nm_name_salt, sizeof(nm_name_salt));
+    ret = register_key_type(&nm_key_type);
     if (ret)
         nm_err("Failed to register key type (err: %d)\n", ret);
     else
