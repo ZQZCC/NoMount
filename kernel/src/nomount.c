@@ -181,12 +181,10 @@ static bool nm_inode_matches_attrs(struct inode *inode, struct inode *r_inode)
 static bool nm_inode_matches_binding(struct inode *inode, const struct path *path, const void *node, bool opaque)
 {
     struct nm_inode_info *info = READ_ONCE(inode->i_private);
-    struct inode *r_inode;
 
     if (!info || info->node != node || !path_equal(&info->r_path, path) || (node && info->opaque != opaque))
         return false;
-    r_inode = path->dentry ? d_backing_inode(path->dentry) : NULL;
-    return nm_inode_matches_attrs(inode, r_inode);
+    return nm_inode_matches_attrs(inode, info->r_inode);
 }
 
 static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule)
