@@ -94,6 +94,7 @@ struct nm_inode_info {
     struct nm_node *node;
     bool opaque;
     bool backing_child;
+    bool direct_ok;
     struct rcu_head rcu;
 };
 
@@ -482,14 +483,18 @@ static inline bool nm_fscrypt_has_encryption_key(struct inode *inode)
 #endif
 }
 
-static bool nm_can_read_direct(struct inode *inode, struct file *file, struct inode *r_inode)
+static bool nm_can_read_direct(struct file *file, struct inode *r_inode)
 {
-    if (!S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
-        return false;
+    if ((file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY) return false;
 #ifdef IS_VERITY
     if (IS_VERITY(r_inode)) return false;
 #endif
-    unsigned long m = r_inode->i_sb->s_magic;
+    return !IS_ENCRYPTED(r_inode) || nm_fscrypt_has_encryption_key(r_inode);
+}
+
+static bool nm_is_direct_fs_supported(struct super_block *sb)
+{
+    unsigned long m = sb->s_magic;
     return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == SQUASHFS_MAGIC
 #if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
         || m == EROFS_SUPER_MAGIC_V1
