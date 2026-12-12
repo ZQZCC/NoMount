@@ -1535,6 +1535,21 @@ static void nm_rebuild_children(struct nm_child_array *array, struct nm_child_ar
     struct nm_child *entries = nm_entries(array);
     u16 b;
 
+    if (old && array->bucket_slots && array->bucket_slots == old->bucket_slots) {
+        struct nm_child *src = nm_entries(old);
+        u32 bucket = nm_child_bucket(array, extra.node ? extra.hash : src[skip].hash);
+        int from = extra.node ? old->starts[bucket] : skip, to = from;
+        int delta = array->count - count;
+
+        for (b = 0; b < array->bucket_slots; b++)
+            array->starts[b] = old->starts[b] + (b > bucket ? delta : 0);
+        memcpy(entries, src, from * sizeof(*entries));
+        if (extra.node) entries[to++] = extra;
+        else from++;
+        memcpy(entries + to, src + from, (count - from) * sizeof(*entries));
+        return;
+    }
+
     if (!array->bucket_slots) {
         int at = 0;
         for (int i = 0; i < count; i++)
