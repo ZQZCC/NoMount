@@ -147,13 +147,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     if (!S_ISLNK(inode->i_mode)) inode->i_opflags |= IOP_NOFOLLOW;
 }
 
-/** Backing inode check helpers **/
-static bool nm_backing_gone(struct dentry *d)
-{
-    struct inode *inode = READ_ONCE(d->d_inode);
-    return !inode || inode->i_nlink == 0;
-}
-
+/** Backing name validation **/
 static __always_inline bool nm_backing_name_matches(struct dentry *dentry, struct dentry *parent, const struct qstr *name, unsigned int *hash)
 {
     const char *wanted;
@@ -264,14 +258,14 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
                                        struct nm_inode_info *info, unsigned int flags)
 {
     struct nm_inode_info *pinfo = (smp_load_acquire(&parent_inode->i_op) == &nm_dir_iops) ? READ_ONCE(parent_inode->i_private) : NULL;
-    struct dentry *backing_parent = pinfo ? pinfo->r_path.dentry : NULL;
-    struct inode *b_dir = backing_parent ? d_backing_inode(backing_parent) : NULL;
-    struct dentry *pinned, *backing;
+    struct inode *b_dir = pinfo ? pinfo->r_inode : NULL;
+    struct dentry *backing_parent, *pinned, *backing;
     int mask = MAY_EXEC, ret;
     unsigned int hash;
     bool valid;
 
     if (!b_dir) return nm_drop_dentry(dentry, flags);
+    backing_parent = pinfo->r_path.dentry;
     if (READ_ONCE(backing_parent->d_flags) & (DCACHE_OP_HASH | DCACHE_OP_COMPARE))
         goto slow_lookup;
 
@@ -306,7 +300,7 @@ slow_lookup:
     if (flags & LOOKUP_RCU) return -ECHILD;
     backing = nm_lookup_one_len_unlocked(name->name, backing_parent, name->len);
     if (IS_ERR(backing)) return PTR_ERR(backing);
-    valid = backing == READ_ONCE(info->r_path.dentry) && d_is_positive(backing) && nm_inode_matches_attrs(inode, d_inode(backing));
+    valid = backing == READ_ONCE(info->r_path.dentry) && d_is_positive(backing) && nm_inode_matches_attrs(inode, info->r_inode);
     dput(backing);
     return valid ? 1 : nm_drop_dentry(dentry, flags);
 }
@@ -376,14 +370,14 @@ static int nm_cached_inode_test(struct inode *inode, void *data)
 static int nm_rebind_path(struct nm_rule_info *rule_info)
 {
     struct dentry *dentry = rule_info->r_path.dentry;
-    struct inode *old_inode = d_backing_inode(dentry), *new_inode;
+    struct inode *old_inode = READ_ONCE(dentry->d_inode), *new_inode;
     struct dentry *parent, *new;
     umode_t mode;
     const char *name;
     unsigned seq;
     u16 len;
 
-    if (!nm_backing_gone(dentry)) return 0;
+    if (old_inode && old_inode->i_nlink) return 0;
 
     if (old_inode) mode = old_inode->i_mode & S_IFMT;
     else if (rule_info->flags & NM_FLAG_IS_DIR) mode = S_IFDIR;
