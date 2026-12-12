@@ -2269,7 +2269,7 @@ static bool nm_uid_in_list(const u32 *list, int count, uid_t uid)
     return false;
 }
 
-static int nm_uids_mutate_locked(const u32 *uids, int n, bool add)
+static int nm_uids_mutate_locked(u32 *uids, int n, bool add)
 {
     struct nm_uid_array *old = rcu_dereference_protected(nm_uids, lockdep_is_held(&nm_mutex));
     struct nm_uid_array *new_arr = NULL;
@@ -2277,16 +2277,11 @@ static int nm_uids_mutate_locked(const u32 *uids, int n, bool add)
 
     if (!add && !old) return -ENOENT;
     for (int i = 0; i < n; i++) {
-        bool hit = old && nm_uid_in_list(old->uids, old_count, uids[i]);
-        bool dup = nm_uid_in_list(uids, i, uids[i]);
-        if (add) {
-            if (hit || dup) err = -EEXIST;
-            else delta++;
-        } else if (!hit || dup) {
-            err = -ENOENT;
-        } else {
-            delta++;
-        }
+        bool hit = old && nm_uid_array_has(old, uids[i]);
+        if (hit == add || nm_uid_in_list(uids, delta, uids[i]))
+            err = add ? -EEXIST : -ENOENT;
+        else
+            uids[delta++] = uids[i];
     }
     if (!delta) return err;
     new_count = add ? old_count + delta : old_count - delta;
@@ -2297,13 +2292,11 @@ static int nm_uids_mutate_locked(const u32 *uids, int n, bool add)
         new_arr->count = new_count;
         int dst = 0;
         for (int i = 0; i < old_count; i++) {
-            if (!add && nm_uid_in_list(uids, n, old->uids[i])) continue;
+            if (!add && nm_uid_in_list(uids, delta, old->uids[i])) continue;
             new_arr->uids[dst++] = old->uids[i];
         }
         if (add) {
-            for (int i = 0; i < n; i++) {
-                if ((old && nm_uid_in_list(old->uids, old_count, uids[i])) || nm_uid_in_list(uids, i, uids[i]))
-                    continue;
+            for (int i = 0; i < delta; i++) {
                 int j = dst++;
                 for (; j > 0 && new_arr->uids[j - 1] > uids[i]; j--) new_arr->uids[j] = new_arr->uids[j - 1];
                 new_arr->uids[j] = uids[i];
