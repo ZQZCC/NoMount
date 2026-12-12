@@ -123,9 +123,8 @@ struct nm_modinfo {
     char *mod_id;
     char *name;
     char *root;
-    int disable;
-    int skip;
-    int has_injectable;
+    size_t root_len;
+    unsigned char disable, skip, has_injectable;
     int count;
     int first_map;
     int nmaps;
@@ -174,6 +173,7 @@ static int nm_catalog_add_module(struct nm_catalog *cat, const char *mod_id, con
     memset(m, 0, sizeof(*m));
     m->mod_id = nm_strdup(mod_id);
     m->name = nm_strdup(name);
+    m->root_len = strlen(root);
     m->root = nm_strdup(root);
     if (!m->mod_id || !m->name || !m->root) return -ENOMEM;
     m->disable = disable;
@@ -222,7 +222,7 @@ static int nm_count_direct(struct nm_catalog *cat, const char *real, size_t rlen
     if (!rlen) return 0;
     for (int i = 0; i < cat->nmods; i++) {
         struct nm_modinfo *m = &cat->mods[i];
-        if (nm_path_prefix(real, rlen, m->root, strlen(m->root))) {
+        if (nm_path_prefix(real, rlen, m->root, m->root_len)) {
             m->count++;
             return 1;
         }
@@ -407,8 +407,9 @@ static noinline int resolve_path(char *base, char *end, const char *cwd, const c
     if (base == end) return 0;
 
     char *out = base;
+    const char *s;
     for (int pass = (*rel == '/'); pass < 2; pass++) {
-        for (const char *s = pass ? rel : cwd; *s; ) {
+        for (s = pass ? rel : cwd; *s; ) {
             while (*s == '/') s++;
             if (!*s) break;
             const char *c = s;
@@ -428,12 +429,9 @@ static noinline int resolve_path(char *base, char *end, const char *cwd, const c
             out += len;
         }
     }
-    if (!lexical) {
-        size_t rel_len = strlen(rel);
-        if (rel_len && rel[rel_len - 1] == '/') {
-            if (out == end) return 0;
-            *out++ = '/';
-        }
+    if (!lexical && s[-1] == '/') {
+        if (out == end) return 0;
+        *out++ = '/';
     }
     return out == base ? -EINVAL : (int)(out - base);
 }
@@ -868,7 +866,6 @@ static int cmd_module_list(struct nm_io *io, struct nm_args *args) {
         if (rc == -ENOENT) { rc = 0; continue; }
         if (rc) break;
         if (!realpath(mod_path, ctx.path)) { rc = -errno; break; }
-        ctx.root_len = strlen(ctx.path);
         if ((rc = nm_path_join(prop_path, sizeof(prop_path), mod_path, "disable"))) break;
         int disable = access(prop_path, F_OK) == 0;
         if (!disable && errno != ENOENT && errno != ENOTDIR) { rc = -errno; break; }
@@ -899,7 +896,7 @@ static int cmd_module_list(struct nm_io *io, struct nm_args *args) {
             for (int i = 0; i < cat.nmods; i++) {
                 struct nm_modinfo *m = &cat.mods[i];
                 if (!m->has_injectable) continue;
-                struct nm_walk ctx = { .catalog = &cat, .module_index = i, .root_len = strlen(m->root) };
+                struct nm_walk ctx = { .catalog = &cat, .module_index = i, .root_len = m->root_len };
                 memcpy(ctx.path, m->root, ctx.root_len + 1);
                 m->first_map = cat.nmaps;
                 rc = nm_walk_partitions(&ctx, targets);
