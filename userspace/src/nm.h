@@ -147,6 +147,7 @@ struct nm_walk {
     struct nm_io *io;
     struct nm_catalog *catalog;
     int module_index;
+    int normalize;
     size_t root_len;
     int has_injectable;
     int error;
@@ -550,12 +551,21 @@ static noinline int nm_queue_rule(struct nm_io *io, const struct nm_args *args, 
         char *start = io->buf + io->req.in_len, *end = io->buf + io->cap;
         if ((size_t)(end - start) < header) goto full;
         char *v = start + header;
-        int vlen = resolve_path(v, end, cwd, vpath, 1), rlen = 0;
-        if (vlen < 0) return nm_invalid_path(vpath, vlen);
-        if (!vlen) goto full;
-        if (rpath && (rlen = resolve_path(v + vlen, end, cwd, rpath, 0)) <= 0) {
-            if (rlen < 0) return nm_invalid_path(rpath, rlen);
-            goto full;
+        int vlen, rlen = 0;
+        if (!cwd) {
+            vlen = strlen(vpath);
+            if (rpath) rlen = vpath - rpath + vlen;
+            if (end - v < vlen + rlen) goto full;
+            memcpy(v, vpath, vlen);
+            if (rlen) memcpy(v + vlen, rpath, rlen);
+        } else {
+            vlen = resolve_path(v, end, cwd, vpath, 1);
+            if (vlen < 0) return nm_invalid_path(vpath, vlen);
+            if (!vlen) goto full;
+            if (rpath && (rlen = resolve_path(v + vlen, end, cwd, rpath, 0)) <= 0) {
+                if (rlen < 0) return nm_invalid_path(rpath, rlen);
+                goto full;
+            }
         }
         if (io->req.cmd == NM_CMD_ADD_RULE) {
             struct nm_rule_hdr h = {
@@ -599,7 +609,7 @@ static void nm_emit(struct nm_walk *ctx, unsigned flags) {
         rc = nm_collect_mapping(ctx, flags);
     } else {
         const char *real = ctx->io->req.cmd == NM_CMD_ADD_RULE && !(flags & NM_FLAG_WHITEOUT) ? ctx->path : NULL;
-        rc = nm_queue_rule(ctx->io, &global_rule, flags, NULL, nm_vpath(ctx), real);
+        rc = nm_queue_rule(ctx->io, &global_rule, flags, ctx->normalize ? "/" : NULL, nm_vpath(ctx), real);
     }
     if (rc && !ctx->error) ctx->error = rc;
 }
@@ -824,6 +834,7 @@ static int cmd_module_load_or_unload(struct nm_io *io, struct nm_args *args, int
     else if (!realpath(args->mod_path, ctx.path)) rc = -errno;
     else if ((rc = nm_dir_exists(ctx.path)) > 0) {
         ctx.root_len = strlen(ctx.path);
+        ctx.normalize = args->mod_targets || ctx.root_len == 1;
         io->req.cmd = is_load ? NM_CMD_ADD_RULE : NM_CMD_DEL_RULE;
         io->req.flags = 0;
         io->req.in_len = 0;
