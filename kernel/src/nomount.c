@@ -1377,8 +1377,9 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
     typeof(dentry->d_flags) new_flags;
 
     if (unlikely(!dentry || !dir)) return;
-    iop = nm_get_nm_iop(smp_load_acquire(&dir->i_op));
     orig = READ_ONCE(dentry->d_op);
+    if (orig == &nm_dops) return;
+    iop = nm_get_nm_iop(smp_load_acquire(&dir->i_op));
     if (unlikely(!injected && !iop && orig) || nm_is_our_dops(iop, orig)) return;
 
     spin_lock(&dentry->d_lock);
