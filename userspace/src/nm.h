@@ -151,6 +151,7 @@ struct nm_walk {
     size_t root_len;
     int has_injectable;
     int error;
+    const char *targets;
     char path[PATH_MAX];
 };
 
@@ -728,6 +729,20 @@ static int nm_check_partition(const char *mod_path, const char *part_name) {
     return nm_dir_exists(path);
 }
 
+static noinline int nm_skip_partition_symlink(const struct nm_walk *ctx, const char *name) {
+    const char *v = nm_vpath(ctx), *p = ctx->targets;
+    char path[PATH_MAX];
+    if (v == ctx->path + ctx->root_len || strcmp(v + 1, name)) return 0;
+    if (!realpath(ctx->path, path) || strncmp(path, ctx->path, ctx->root_len) || strcmp(path + ctx->root_len, v)) return 0;
+    while (nm_next_partition(&p, path) > 0) {
+        if (strcmp(path, name)) continue;
+        memcpy(path, ctx->path, ctx->root_len);
+        path[ctx->root_len] = '\0';
+        return nm_check_partition(path, name) > 0;
+    }
+    return 0;
+}
+
 /* --- module traversal --- */
 
 static int nm_marker(int fd, const char *name) {
@@ -766,6 +781,7 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
     if (type == DT_LNK) {
         if (fstatat(parent_fd, name, &st, 0)) return errno == ENOENT || errno == ENOTDIR ? 0 : -errno;
         type = st.st_mode >> 12;
+        if (type == DT_DIR && nm_skip_partition_symlink(ctx, name)) return 0;
         if (ctx->catalog && (rc = nm_collect_mapping(ctx, type == DT_DIR ? NM_FLAG_VIRTUAL_DIR : 0))) return rc;
     }
     if (type != DT_DIR) {
@@ -811,6 +827,7 @@ done:
 static int nm_walk_partitions(struct nm_walk *ctx, const char *targets) {
     char part[PATH_MAX];
     int rc;
+    ctx->targets = targets;
     while ((rc = nm_next_partition(&targets, part)) > 0) {
         if ((rc = nm_check_partition(ctx->path, part)) < 0) return rc;
         if (!rc) continue;
