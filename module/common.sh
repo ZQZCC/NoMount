@@ -125,3 +125,19 @@ ensure_lkm_loaded() {
     _lock_release
     return 0
 }
+
+preflight_or_exit() {
+    [ -d "$NOMOUNT_DATA" ] || mkdir -p "$NOMOUNT_DATA"
+
+    if [ -f "$NOMOUNT_DATA/disable" ]; then
+        klog "SKIPPED initialization, safe mode active"
+        exit 0
+    fi
+
+    bootloop_check || exit 1
+
+    if ! ensure_lkm_loaded; then
+        disable_module "❌ Kernel not patched or module failed to load"
+        exit 1
+    fi
+}

@@ -4,20 +4,7 @@ MODDIR=${0%/*}
 
 MODULES_DIR="/data/adb/modules"
 
-[ -d "$NOMOUNT_DATA" ] || mkdir -p "$NOMOUNT_DATA"
-
-if [ -f "$NOMOUNT_DATA/disable" ]; then
-    exit 0
-fi
-
-if ! bootloop_check; then
-    exit 1
-fi
-
-if ! ensure_lkm_loaded; then
-    disable_module "❌ Kernel not patched or module failed to load"
-    exit 1
-fi
+preflight_or_exit
 
 if ! _lock_acquire "$NOMOUNT_DATA/.inject.flock" 120; then
     klogerr "failed to acquire injection lock"
@@ -57,5 +44,4 @@ if [ "$#" -gt 0 ] && ! "$LOADER" module load "$@"; then
 fi
 
 klog "Injection completed"
-sed -i "s|^description=.*|description=$BASE_DESC|" "$PROP_FILE"
 exit 0
