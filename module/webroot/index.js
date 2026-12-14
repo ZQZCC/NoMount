@@ -535,29 +535,21 @@ async function getRealUidEntries() {
     return entries;
 }
 
-async function ensureAppsCache(force = false) {
-    if (!force && allAppsCache.length > 0) return;
-
-    if (!force) {
-        try {
-            const cachedApps = JSON.parse(localStorage.getItem('nm_apps_cache'));
-            if (Array.isArray(cachedApps)) {
-                allAppsCache = cachedApps;
-                if (Date.now() - (Number(localStorage.getItem('nm_apps_cache_ts')) || 0) >= 300000) {
-                    ensureAppsCache(true).then(() => {
-                        const modal = document.getElementById('app-selector-modal');
-                        if (modal?.classList.contains('active')) {
-                            filterAndRender(document.getElementById('app-search-input').value, true);
-                        }
-                    });
-                }
-                return;
-            }
-        } catch (e) {
-            console.warn("Failed to load apps from LocalStorage, fetching fresh data...", e);
+function hydrateAppsCache() {
+    if (allAppsCache.length > 0) return true;
+    try {
+        const cachedApps = JSON.parse(localStorage.getItem('nm_apps_cache'));
+        if (Array.isArray(cachedApps) && cachedApps.length > 0) {
+            allAppsCache = cachedApps;
+            return true;
         }
+    } catch (e) {
+        console.warn("Failed to load apps from LocalStorage, fetching fresh data...", e);
     }
+    return false;
+}
 
+async function ensureAppsCache() {
     if (appLoadingPromise) return appLoadingPromise;
     appLoadingPromise = (async () => {
         try {
@@ -585,7 +577,7 @@ async function ensureAppsCache(force = false) {
             const uidEntriesPromise = hasPm ? null : getRealUidEntries();
 
             for (let i = 0; i < pkgs.length; i += chunkSize) {
-                if (i) await delay(15);
+                if (i) await delay(0);
                 const chunkInfo = api.getPackagesInfo(JSON.stringify(pkgs.slice(i, i + chunkSize)));
                 if (chunkInfo) tempCache.push(...JSON.parse(chunkInfo));
             }
@@ -671,22 +663,22 @@ async function openAppSelector() {
     }, { root: container, rootMargin: '400px' });
 
     try {
-        const ready = allAppsCache.length > 0;
+        const ready = hydrateAppsCache();
         if (ready) filterAndRender();
         else container.replaceChildren(el('div', { class: 'loading-spinner' }, '加载中...'));
+        searchInput.oninput = () => {
+            clearTimeout(filterTimeout);
+            filterTimeout = setTimeout(() => { if (allAppsCache.length) filterAndRender(searchInput.value); }, 200);
+        };
         modal.classList.add('active');
-        if (!ready) {
+        if (!ready || Date.now() - (Number(localStorage.getItem('nm_apps_cache_ts')) || 0) >= 300000) {
             await Promise.allSettled(content.getAnimations().map(a => a.finished));
             if (listObserver !== observer) return;
             await ensureAppsCache();
             if (listObserver !== observer) return;
-            filterAndRender(searchInput.value);
-            container.classList.add('content-enter');
+            filterAndRender(searchInput.value, ready);
+            if (!ready) container.classList.add('content-enter');
         }
-        searchInput.oninput = () => {
-            clearTimeout(filterTimeout);
-            filterTimeout = setTimeout(() => filterAndRender(searchInput.value), 200);
-        };
     } catch (e) {
         if (listObserver === observer) {
             modal.classList.add('active');
@@ -1163,7 +1155,7 @@ function initDelegationAndAttach() {
         document.getElementById('app-list-container').replaceChildren(
             el('div', { class: 'loading-spinner' }, '加载中...')
         );
-        await ensureAppsCache(true);
+        await ensureAppsCache();
         filterAndRender(document.getElementById('app-search-input')?.value || '');
     });
 }
@@ -1193,13 +1185,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initScrollListener();
     updateTopAppBar();
     viewLoadState['view-home'] = true;
-    loadHome(loadModules).then(() => {
-        if ('requestIdleCallback' in window) {
-            requestIdleCallback(() => ensureAppsCache());
-        } else {
-            setTimeout(() => ensureAppsCache(), 200);
-        }
-    });
+    loadHome(loadModules);
     document.body.classList.remove('loading');
 
     loadExclusions();
