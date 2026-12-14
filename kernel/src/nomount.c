@@ -1005,7 +1005,7 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
 
 static const char *nm_get_link(struct dentry *dentry, struct inode *inode, struct delayed_call *done)
 {
-    struct nm_inode_info *info = inode->i_private;
+    struct nm_inode_info *info = READ_ONCE(inode->i_private);
     struct inode *real_inode;
     if (unlikely(!info || !info->r_path.dentry)) return ERR_PTR(-ECHILD);
 
@@ -1869,20 +1869,21 @@ static int nm_unwrap_virtual_backing(struct path *path)
 static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsigned int uid_end,
                            unsigned int deny_start, unsigned int deny_end, struct nm_rule *out)
 {
-    if (flags & ~(NM_FLAG_VIRTUAL_DIR | NM_FLAG_WHITEOUT | NM_FLAG_OPAQUE)) return -EINVAL;
+    if (flags & ~(NM_FLAG_VIRTUAL_DIR | NM_FLAG_WHITEOUT | NM_FLAG_OPAQUE | NM_FLAG_NOFOLLOW)) return -EINVAL;
     if ((flags & NM_FLAG_WHITEOUT) && (flags & (NM_FLAG_VIRTUAL_DIR | NM_FLAG_OPAQUE))) return -EINVAL;
     bool backed = !(flags & (NM_FLAG_WHITEOUT | NM_FLAG_VIRTUAL_DIR));
+    if ((flags & NM_FLAG_NOFOLLOW) && (!backed || (flags & NM_FLAG_OPAQUE))) return -EINVAL;
     if (backed && !r_path) return -EINVAL;
     if (flags & NM_FLAG_VIRTUAL_DIR) flags |= NM_FLAG_IS_DIR;
 
     memset(out, 0, sizeof(*out));
-    out->flags = flags;
+    out->flags = flags & ~NM_FLAG_NOFOLLOW;
     out->target_uid = uid;
     out->uid_end = uid_end;
     out->deny_start = deny_start;
     out->deny_end = deny_end;
     if (backed) {
-        int err = kern_path(r_path, LOOKUP_FOLLOW, &out->r_path);
+        int err = kern_path(r_path, flags & NM_FLAG_NOFOLLOW ? 0 : LOOKUP_FOLLOW, &out->r_path);
         if (err) return err;
         err = nm_unwrap_virtual_backing(&out->r_path);
         if (err) {

@@ -20,7 +20,7 @@
 #ifndef NAME_MAX
 #define NAME_MAX  255
 #endif
-enum { NM_FLAG_VIRTUAL_DIR = 2, NM_FLAG_WHITEOUT = 4, NM_FLAG_OPAQUE = 8 };
+enum { NM_FLAG_VIRTUAL_DIR = 2, NM_FLAG_WHITEOUT = 4, NM_FLAG_OPAQUE = 8, NM_FLAG_NOFOLLOW = 16 };
 
 enum {
     NM_CMD_UNSPEC = 0,
@@ -770,6 +770,26 @@ static int nm_directory_rule(int fd, int check_contents) {
     return entries ? NM_FLAG_OPAQUE : NM_FLAG_WHITEOUT;
 }
 
+static noinline int nm_preserve_link(struct nm_walk *ctx, int fd, const char *name) {
+    char *v = (char *)nm_vpath(ctx), *slash = v[0] == '/' ? strrchr(v, '/') : NULL;
+    char target[PATH_MAX], resolved[PATH_MAX];
+    ssize_t n;
+    if (!slash || slash == v || (n = readlinkat(fd, name, target, sizeof(target) - 1)) <= 0 || n == (ssize_t)sizeof(target) - 1)
+        return 0;
+    target[n] = '\0';
+    *slash = '\0';
+    int rlen = resolve_path(resolved, resolved + sizeof(resolved) - 1, v, target, 1);
+    *slash = '/';
+    if (rlen <= 1) return 0;
+    resolved[rlen] = '\0';
+    const char *seg = resolved + 1, *end = strchr(seg, '/');
+    size_t len = end ? (size_t)(end - seg) : (size_t)(rlen - 1);
+    if ((len == 6 && !memcmp(seg, "system", 6)) || nm_is_partition(seg, len)) return 1;
+    for (const char *p = ctx->targets; p && nm_next_partition(&p, target) > 0; )
+        if (strlen(target) == len && !memcmp(target, seg, len)) return 1;
+    return 0;
+}
+
 static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
                            unsigned char type, const struct nm_ancestor *parent) {
     struct stat st;
@@ -779,6 +799,11 @@ static int nm_walk_module(struct nm_walk *ctx, int parent_fd, const char *name,
         type = st.st_mode >> 12;
     }
     if (type == DT_LNK) {
+        if (parent && strcmp(name, ".replace") && strcmp(name, ".remove") &&
+            nm_preserve_link(ctx, parent_fd, name)) {
+            if (!ctx->catalog) nm_emit(ctx, NM_FLAG_NOFOLLOW);
+            return 0;
+        }
         if (fstatat(parent_fd, name, &st, 0)) return errno == ENOENT || errno == ENOTDIR ? 0 : -errno;
         type = st.st_mode >> 12;
         if (type == DT_DIR && nm_skip_partition_symlink(ctx, name)) return 0;
