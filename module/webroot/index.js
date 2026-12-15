@@ -298,14 +298,14 @@ async function loadHome(loadStats = () => readModules().then(updateModuleStats))
                       aRel = raw[2] || unk,
                       aSdk = raw[3] || unk,
                       mVer = raw[4] || unk,
-                      dVer = raw[5] || unk;
-
-                const nmMode = (parts[6] || '').toLowerCase();
+                      nmMode = (parts[6] || '').toLowerCase(),
+                      active = Boolean(nmMode),
+                      dVer = active ? (raw[5] || unk) : unk;
                 const homeData = {
                     kernelVer: kVer, deviceModel: model,
                     androidInfo: `Android ${aRel} (API ${aSdk})`,
                     versionFull: `${mVer}-${dVer.split('-')[0]}`,
-                    active: dVer !== unk,
+                    active,
                     nmMode
                 };
 
@@ -788,7 +788,7 @@ async function loadOptions() {
 
     if (swSafe) {
         swSafe.checked = safeMode;
-        swSafe.onchange = e => exec(e.target.checked ? `touch ${FILES.disable}` : `rm ${FILES.disable}`);
+        swSafe.onchange = e => exec(e.target.checked ? `touch ${FILES.disable}` : `rm -f ${FILES.disable}`);
     }
 
     if (swIso && swIsoCard) {
