@@ -48,9 +48,52 @@ try_load_ko() {
   return 1
 }
 
+detect_android17_6_18_kmi() {
+  local krel="$1" kmi="" gen patch_ver
+
+  # 1. KernelSU: ksud boot-info current-kmi
+  if command -v ksud >/dev/null 2>&1; then
+    kmi=$(ksud boot-info current-kmi 2>/dev/null || true)
+  elif [ -x /data/adb/ksu/bin/ksud ]; then
+    kmi=$(/data/adb/ksu/bin/ksud boot-info current-kmi 2>/dev/null || true)
+  fi
+  case "$kmi" in
+    *-kg5*) echo 5; return 0 ;;
+    *-kg6*) echo 6; return 0 ;;
+  esac
+
+  # 2. Parse generation from uname -r (e.g. 6.18.32-android17-5-g...)
+  case "$krel" in
+    *android17-[0-9]*)
+      gen=${krel#*android17-}
+      gen=${gen%%[!0-9]*}
+      case "$gen" in
+        '') ;;
+        0|1|2|3|4|5) echo 5; return 0 ;;
+        *) echo 6; return 0 ;;
+      esac
+      ;;
+  esac
+
+  # 3. Version heuristic
+  case "$krel" in
+    6.18.[0-9]*)
+      patch_ver=${krel#6.18.}
+      patch_ver=${patch_ver%%[!0-9]*}
+      if [ "$patch_ver" -le 32 ] 2>/dev/null; then
+        echo 5; return 0
+      elif [ "$patch_ver" -ge 65 ] 2>/dev/null; then
+        echo 6; return 0
+      fi
+      ;;
+  esac
+
+  return 1
+}
+
 load_ko_for_kernel() {
-  local kver="$1" akver="$2"
-  local exact="$MODPATH/lkm/nomount-${akver}-${kver}.ko"
+  local kver="$1" akver="$2" kmi_suffix="$3"
+  local exact="$MODPATH/lkm/nomount-${akver}-${kver}${kmi_suffix}.ko"
   local mod
   local found=0
 
@@ -63,7 +106,7 @@ load_ko_for_kernel() {
     fi
   fi
 
-  for mod in "$MODPATH"/lkm/nomount*-${kver}.ko; do
+  for mod in "$MODPATH"/lkm/nomount*-${kver}${kmi_suffix}.ko; do
     [ -f "$mod" ] || continue
     [ "$mod" = "$exact" ] && continue
     found=1
@@ -112,6 +155,25 @@ fi
 
 [ "$BUILTIN" = true ] || ROOT_INSMOD=$(find_root_insmod)
 
+KMI_SUFFIX=""
+if [ "$BUILTIN" != true ] && [ "$KVER" = "6.18" ] && [ "$AKVER" = "android17" ]; then
+  if KMI_GEN=$(detect_android17_6_18_kmi "$KREL") && [ -n "$KMI_GEN" ]; then
+    KMI_SUFFIX="-kg${KMI_GEN}"
+    ui_print "- Detected android17-6.18 KMI: kg${KMI_GEN}"
+  else
+    ui_print " "
+    ui_print "***************************************************"
+    ui_print "* [!] android17-6.18 KMI generation unknown        *"
+    ui_print "***************************************************"
+    ui_print "* Could not determine KMI generation (kg5/kg6).    *"
+    ui_print "* Refusing to load a potentially incompatible LKM  *"
+    ui_print "* to avoid bootloop.                               *"
+    ui_print "***************************************************"
+    ui_print " "
+    abort "! Unknown android17-6.18 KMI generation"
+  fi
+fi
+
 if [ "$BUILTIN" = true ]; then
   ui_print "  [OK] NoMount is built into the kernel."
   rm -rf "$MODPATH/lkm"
@@ -120,7 +182,7 @@ elif [ "$LKM_RUNNING" = true ]; then
   ui_print "  [*] Active LKM detected."
   ui_print "  [*] Verifying new driver (no unload)..."
 
-  load_ko_for_kernel "$KVER" "$AKVER"
+  load_ko_for_kernel "$KVER" "$AKVER" "$KMI_SUFFIX"
   KO_RC=$?
 
   if [ "$KO_RC" = 0 ]; then
@@ -142,7 +204,7 @@ elif [ "$LKM_RUNNING" = true ]; then
 else
   ui_print "  [*] Built-in support not found. Attempting LKM injection..."
 
-  if load_ko_for_kernel "$KVER" "$AKVER"; then
+  if load_ko_for_kernel "$KVER" "$AKVER" "$KMI_SUFFIX"; then
     LOADED_FRESH=true
   fi
 
