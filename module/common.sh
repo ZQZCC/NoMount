@@ -67,6 +67,8 @@ _lock_acquire() {
 
 _lock_release() { exec 9>&-; }
 
+BOOTLOOP_MAX=3
+
 bootloop_check() {
     if ! _lock_acquire "$NOMOUNT_DATA/.boot.flock" 15; then
         klogerr "failed to acquire boot lock"
@@ -78,24 +80,38 @@ bootloop_check() {
         return 1
     fi
 
-    local current prev="MISSING"
-    current=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    local current="" prev="" count=""
+    IFS= read -r current 2>/dev/null < /proc/sys/kernel/random/boot_id
     if [ -z "$current" ]; then
         current=$(grep '^btime ' /proc/stat 2>/dev/null | cut -d' ' -f2)
         current="fallback-${current:-unknown}"
     fi
 
-    if [ -f "$BOOT_SEMAPHORE" ] && [ -s "$BOOT_SEMAPHORE" ]; then
-        IFS= read -r prev 2>/dev/null < "$BOOT_SEMAPHORE"
-        if [ "$prev" != "$current" ]; then
-            klogerr "Bootloop detected (prev=$prev current=$current)"
+    if [ -s "$BOOT_SEMAPHORE" ]; then
+        { IFS= read -r prev; IFS= read -r count; } 2>/dev/null < "$BOOT_SEMAPHORE"
+        [ -n "$prev" ] || prev="MISSING"
+        if [ "$prev" = "$current" ]; then
+            _lock_release
+            return 0
+        fi
+    fi
+
+    if [ -n "$prev" ]; then
+        case "$count" in
+            ''|*[!0-9]*) count=0 ;;
+        esac
+        count=$((count + 1))
+        if [ "$count" -ge "$BOOTLOOP_MAX" ]; then
+            klogerr "Bootloop detected (prev=$prev current=$current count=$count/$BOOTLOOP_MAX)"
             disable_module "🚨 Bootloop Prevented"
             _lock_release
             return 1
         fi
+        klogwarn "Unclean boot detected (prev=$prev current=$current count=$count/$BOOTLOOP_MAX), allowing boot"
+        printf '%s\n%s\n' "$current" "$count" > "$BOOT_SEMAPHORE"
     else
         klog "NoMount module boot log started"
-        echo "$current" > "$BOOT_SEMAPHORE"
+        printf '%s\n%s\n' "$current" "0" > "$BOOT_SEMAPHORE"
     fi
 
     _lock_release
