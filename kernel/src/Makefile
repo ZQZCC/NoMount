@@ -25,3 +25,14 @@ endif
 ifeq ($(shell grep -qE 'vfs_getattr_nosec([^;]*,){3}' $(srctree)/include/linux/fs.h 2>/dev/null && echo 1 || echo 0),1)
 ccflags-y += -DNM_HAS_GETATTR_REQUEST_MASK
 endif
+
+# Some downstream kernels remove ->iterate from file_operations while
+# keeping an older LINUX_VERSION_CODE. Detect the field signature directly.
+NM_FS_H := $(srctree)/include/linux/fs.h
+ifneq ($(wildcard $(NM_FS_H)),)
+ifeq ($(shell grep -qE '\(\*[[:space:]]*iterate\)[[:space:]]*\([^;]*dir_context[^;]*\)' $(NM_FS_H) 2>/dev/null && echo 1 || echo 0),1)
+ccflags-y += -DNM_HAS_ITERATE=1
+else
+ccflags-y += -DNM_HAS_ITERATE=0
+endif
+endif

@@ -1218,7 +1218,7 @@ static const struct file_operations nm_dir_fops = {
     .llseek = default_llseek,
     .read = generic_read_dir,
     .iterate_shared = nm_dir_iterate_dir,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+#if NM_HAS_ITERATE
     .iterate = nm_dir_iterate_dir,
 #endif
 };
@@ -1328,7 +1328,7 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
         return -EBUSY;
     }
     bool iterate = fop && (fop->iterate_shared
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+#if NM_HAS_ITERATE
         || fop->iterate
 #endif
     );
@@ -1356,7 +1356,7 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
         ops->fake_fop = *fop;
         ops->fake_fop.owner = THIS_MODULE;
         if (fop->iterate_shared) ops->fake_fop.iterate_shared = nm_hijacked_iterate_dir;
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+#if NM_HAS_ITERATE
         if (fop->iterate) ops->fake_fop.iterate = nm_hijacked_iterate_dir;
 #endif
     }
