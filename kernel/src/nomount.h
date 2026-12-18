@@ -336,6 +336,8 @@ struct nm_del_hdr {
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 13, 0)
 #define sb_rdonly(sb) ((sb)->s_flags & MS_RDONLY)
+#define file_write_and_wait_range(file, lstart, lend) \
+    filemap_write_and_wait_range((file)->f_mapping, (lstart), (lend))
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
