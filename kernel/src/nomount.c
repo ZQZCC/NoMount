@@ -119,7 +119,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     struct inode *r_inode = info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
 
     info->r_inode = r_inode;
-    info->direct_ok = r_inode && S_ISREG(r_inode->i_mode) && nm_is_direct_fs_supported(r_inode->i_sb);
+    info->direct_ok = r_inode && S_ISREG(r_inode->i_mode) && inode->i_sb->s_magic != OVERLAYFS_SUPER_MAGIC && nm_is_direct_fs_supported(r_inode->i_sb);
     inode->i_ino = v_ino;
     inode->i_private = info;
     inode->i_mode   = r_inode ? nm_visible_mode(r_inode->i_mode) : (S_IFDIR | 0755);
