@@ -462,7 +462,7 @@ struct nm_proxy_ctx {
     struct dir_context *orig_ctx;
     struct nm_node *dir_node;
     uid_t fsuid;
-    bool emitted;
+    bool emitted, stopped;
     bool native_view;
 };
 
@@ -491,6 +491,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     ret = orig_ctx->actor(orig_ctx, name, namelen, offset, ino, d_type);
     proxy->ctx.pos = orig_ctx->pos;
     proxy->emitted = true;
+    proxy->stopped = ret != NM_ACTOR_CONTINUE;
 
     return ret;
 }
@@ -589,7 +590,11 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     };
     res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     ctx->pos = proxy_ctx.ctx.pos;
-    if (res < 0 || proxy_ctx.emitted) return res;
+    if (res < 0 || proxy_ctx.stopped) return res;
+    if (proxy_ctx.emitted) {
+        struct inode *inode = file_inode(real_file);
+        if (proxy_ctx.dir_node || !nm_is_immutable_fs(inode->i_sb) || ctx->pos < i_size_read(inode)) return res;
+    }
     ctx->pos = nm_pack_pos(0, 0);
 
 emit_virtual:

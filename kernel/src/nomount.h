@@ -507,29 +507,25 @@ static bool nm_can_read_direct(struct file *file, struct inode *r_inode)
     return !IS_ENCRYPTED(r_inode) || nm_fscrypt_has_encryption_key(r_inode);
 }
 
+static inline bool nm_is_immutable_fs(struct super_block *sb)
+{
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
+    if (sb->s_magic == EROFS_SUPER_MAGIC_V1) return true;
+#endif
+    return sb->s_magic == SQUASHFS_MAGIC;
+}
+
 static bool nm_is_direct_fs_supported(struct super_block *sb)
 {
     unsigned long m = sb->s_magic;
-    return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == SQUASHFS_MAGIC
-#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
-        || m == EROFS_SUPER_MAGIC_V1
-#endif
-        || m == RAMFS_MAGIC;
+    return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == RAMFS_MAGIC || nm_is_immutable_fs(sb);
 }
 
 static bool nm_is_native_fs_supported(struct super_block *sb)
 {
     unsigned long m = sb->s_magic;
-    if (m == SQUASHFS_MAGIC
-#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
-     || m == EROFS_SUPER_MAGIC_V1
-#endif
-     || ((m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && sb_rdonly(sb)))
-        return true;
-
-    return false;
+    return nm_is_immutable_fs(sb) || ((m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && sb_rdonly(sb));
 }
-
 
 static bool nm_is_pseudo_fs(struct super_block *sb)
 {
