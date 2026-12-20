@@ -6,6 +6,7 @@
 #include <linux/uaccess.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/security.h>
 #include "nomount.h"
 
 /*** Helpers ***/
@@ -114,6 +115,22 @@ static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct 
 }
 
 /** Inode initialization **/
+static void nm_init_inode_secctx(struct inode *inode, struct inode *r_inode)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+    struct lsm_context cp = { };
+    if (security_inode_getsecctx(r_inode, &cp) || !cp.context) return;
+    (void)security_inode_notifysecctx(inode, cp.context, cp.len);
+    security_release_secctx(&cp);
+#else
+    void *ctx = NULL;
+    u32 ctxlen = 0;
+    if (security_inode_getsecctx(r_inode, &ctx, &ctxlen) || !ctx) return;
+    (void)security_inode_notifysecctx(inode, ctx, ctxlen);
+    security_release_secctx(ctx, ctxlen);
+#endif
+}
+
 static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *info, unsigned long v_ino)
 {
     struct inode *r_inode = info->r_path.dentry ? d_backing_inode(info->r_path.dentry) : NULL;
@@ -141,6 +158,8 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     if (r_inode) {
         nm_sync_inode_times(inode, r_inode);
         inode->i_mapping = r_inode->i_mapping;
+        if (nm_is_immutable_fs(inode->i_sb) || inode->i_sb->s_magic == EXT4_SUPER_MAGIC || inode->i_sb->s_magic == F2FS_SUPER_MAGIC || inode->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC)
+            nm_init_inode_secctx(inode, r_inode);
     }
     inode->i_flags |= S_NOATIME | S_NOCMTIME | S_NOSEC;
     if (!r_inode) inode->i_flags |= S_PRIVATE;
