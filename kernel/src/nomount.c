@@ -563,6 +563,15 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
 	}
 }
 
+static loff_t nm_hijacked_dir_llseek(struct file *file, loff_t offset, int whence)
+{
+    if (whence == SEEK_CUR && !offset && nm_is_virtual_pos(file->f_pos))
+        return file->f_pos;
+    if (whence == SEEK_SET && nm_is_virtual_pos(offset))
+        return default_llseek(file, offset, whence);
+    return nm_get_nm_fop(file->f_op)->orig_fop->llseek(file, offset, whence);
+}
+
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
                            struct nm_node *dir_node, bool native_view, bool opaque)
 {
@@ -591,10 +600,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
     ctx->pos = proxy_ctx.ctx.pos;
     if (res < 0 || proxy_ctx.stopped) return res;
-    if (proxy_ctx.emitted) {
-        struct inode *inode = file_inode(real_file);
-        if (!nm_is_immutable_fs(inode->i_sb) || ctx->pos < i_size_read(inode)) return res;
-    }
+    if (proxy_ctx.emitted && !nm_native_readdir_eof(file_inode(real_file), ctx->pos)) return res;
     ctx->pos = nm_pack_pos(0, 0);
 
 emit_virtual:
@@ -1360,6 +1366,7 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
     if (fop) {
         ops->fake_fop = *fop;
         ops->fake_fop.owner = THIS_MODULE;
+        if (iterate && fop->llseek) ops->fake_fop.llseek = nm_hijacked_dir_llseek;
         if (fop->iterate_shared) ops->fake_fop.iterate_shared = nm_hijacked_iterate_dir;
 #if NM_HAS_ITERATE
         if (fop->iterate) ops->fake_fop.iterate = nm_hijacked_iterate_dir;

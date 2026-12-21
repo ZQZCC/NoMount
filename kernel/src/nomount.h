@@ -527,6 +527,22 @@ static bool nm_is_native_fs_supported(struct super_block *sb)
     return nm_is_immutable_fs(sb) || ((m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && sb_rdonly(sb));
 }
 
+static inline bool nm_native_readdir_eof(struct inode *inode, loff_t pos)
+{
+    struct super_block *sb = inode->i_sb;
+    if (nm_is_immutable_fs(sb))
+        return pos >= i_size_read(inode);
+    switch (sb->s_magic) {
+    case EXT4_SUPER_MAGIC:
+    case F2FS_SUPER_MAGIC:
+    case TMPFS_MAGIC:
+    case RAMFS_MAGIC:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static bool nm_is_pseudo_fs(struct super_block *sb)
 {
     switch (sb->s_magic) {
