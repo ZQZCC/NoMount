@@ -1916,26 +1916,29 @@ static inline void nm_copy_rule(struct nm_rule *dst, const struct nm_rule *src)
     if (dst->r_path.dentry) path_get(&dst->r_path);
 }
 
-static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_node, const struct path *parent, const char *name)
+static void nm_prepare_native_child(struct nm_node *node, struct nm_node *parent_node, const struct path *parent, const char *name)
 {
-    struct super_block *sb = parent->dentry->d_sb;
-    bool native = nm_is_native_fs_supported(sb);
-    if (!native && sb->s_magic != EXT4_SUPER_MAGIC) return;
+    if (rcu_access_pointer(parent_node->rules)) return;
 
+    struct super_block *sb = parent->dentry->d_sb;
+    bool native = nm_is_native_fs_supported(sb) && !IS_ENCRYPTED(d_backing_inode(parent->dentry));
     struct nm_rule_array *rules = rcu_dereference_protected(node->rules, lockdep_is_held(&nm_mutex));
-    struct nm_rule *rule = &rules->rules[0];
+    bool is_reg = rules && rules->rules[0].dtype == DT_REG;
     struct path path;
 
-    if (rcu_access_pointer(parent_node->rules) || rule->dtype != DT_REG) return;
+    if (!native && (sb->s_magic != EXT4_SUPER_MAGIC || !is_reg)) return;
+
     int err = vfs_path_lookup(parent->dentry, parent->mnt, name, 0, &path);
     if (err) {
         if (native && err == -ENOENT) node->flags |= NM_NODE_NATIVE_ABSENT;
         return;
     }
-    struct inode *inode = d_backing_inode(path.dentry);
-    if (path.dentry->d_parent == parent->dentry && S_ISREG(inode->i_mode) && inode->i_nlink == 1) {
-        node->v_ino = inode->i_ino;
-        if (native) node->flags |= NM_NODE_NATIVE_FILE;
+    if (is_reg) {
+        struct inode *inode = d_backing_inode(path.dentry);
+        if (path.dentry->d_parent == parent->dentry && S_ISREG(inode->i_mode) && inode->i_nlink == 1) {
+            node->v_ino = inode->i_ino;
+            if (native) node->flags |= NM_NODE_NATIVE_FILE;
+        }
     }
     path_put(&path);
 }
@@ -1952,7 +1955,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
         int slash = len - 1;
         while (slash > 0 && target->path[slash] != '/') slash--;
         int parent_len = slash ? slash : 1;
-        const char *name = target->path + slash + 1;
+        const char *name = child->path + slash + 1;
         int name_len = len - slash - 1;
         u32 hash = nm_name_hash(target->path, parent_len);
 
@@ -1960,7 +1963,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
             struct nm_rule_array *prules = rcu_dereference_protected(parent->rules, lockdep_is_held(&nm_mutex));
             if (!prules) {
                 if (!parent->pinned_path.dentry) { err = -ENOENT; break; }
-                nm_prepare_native_file(child, parent, &parent->pinned_path, name);
+                nm_prepare_native_child(child, parent, &parent->pinned_path, name);
                 if (!(err = nm_hijack_dir_ops(parent, d_backing_inode(parent->pinned_path.dentry))))
                     err = nm_inject_child_locked(parent, child, name, name_len, &parent->pinned_path);
                 break;
@@ -2020,7 +2023,7 @@ static int nm_generate_virtual_topology(struct nm_node *target, unsigned int uid
                 }
             }
             if (!err && !virtual) {
-                nm_prepare_native_file(child, anchor, &path, name);
+                nm_prepare_native_child(child, anchor, &path, name);
                 err = nm_hijack_dir_ops(anchor, inode);
             }
             if (!err && !(err = nm_inject_child_locked(anchor, child, name, name_len, &path)) && anchor_fresh)
