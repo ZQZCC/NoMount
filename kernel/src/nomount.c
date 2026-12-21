@@ -848,12 +848,16 @@ static int nm_release(struct inode *inode, struct file *file)
 static loff_t nm_llseek(struct file *file, loff_t offset, int whence)
 {
     struct file *real_file = file->private_data;
+    loff_t ret;
+
     if (real_file && (whence == SEEK_DATA || whence == SEEK_HOLE)) {
-        loff_t ret = vfs_llseek(real_file, offset, whence);
+        ret = vfs_llseek(real_file, offset, whence);
         if (ret >= 0) file->f_pos = ret;
-        return ret;
+    } else {
+        ret = generic_file_llseek(file, offset, whence);
     }
-    return generic_file_llseek(file, offset, whence);
+    if (ret >= 0 && whence >= SEEK_END) nm_sync_inode_size(file_inode(file), file->f_mapping->host);
+    return ret;
 }
 
 static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
@@ -1005,7 +1009,7 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     inode_unlock(r_inode);
 
     if (likely(!err)) {
-        if (attr->ia_valid & ATTR_SIZE) i_size_write(v_inode, i_size_read(r_inode));
+        if (attr->ia_valid & ATTR_SIZE) nm_sync_inode_size(v_inode, r_inode);
         if (attr->ia_valid & ATTR_MODE) v_inode->i_mode = nm_visible_mode(r_inode->i_mode);
         if (attr->ia_valid & ATTR_UID)  v_inode->i_uid = r_inode->i_uid;
         if (attr->ia_valid & ATTR_GID)  v_inode->i_gid = r_inode->i_gid;
