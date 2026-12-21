@@ -468,6 +468,7 @@ struct nm_proxy_ctx {
 
 static bool nm_rule_needs_readdir(struct nm_node *node, struct nm_rule *rule)
 {
+    if (rule->flags & NM_FLAG_WHITEOUT) return !(node->flags & NM_NODE_NATIVE_ABSENT);
     return !(node->flags & NM_NODE_NATIVE_FILE) || rule->dtype != DT_REG;
 }
 
@@ -491,7 +492,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     ret = orig_ctx->actor(orig_ctx, name, namelen, offset, ino, d_type);
     proxy->ctx.pos = orig_ctx->pos;
     proxy->emitted = true;
-    proxy->stopped = ret != NM_ACTOR_CONTINUE;
+    if (unlikely(ret != NM_ACTOR_CONTINUE)) proxy->stopped = true;
 
     return ret;
 }
@@ -535,30 +536,32 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
 		int name_len = 0;
 		unsigned long v_ino = 0;
 		unsigned char d_type = 0;
-		bool do_emit = false, has_more = false;
+		bool has_more = false;
 		u32 cur_frag = 0, next_frag = 0;
 
 		rcu_read_lock();
 		struct nm_child_array *array = rcu_dereference(dir_node->children);
 		if (array && id < (u32)array->count) {
-			struct nm_node *node = nm_entries(array)[id].node;
+			struct nm_child *entries = nm_entries(array);
+			struct nm_node *node = entries[id].node;
 			struct nm_rule *rule = nm_select_rule(node, fsuid);
-			cur_frag = nm_child_frag(nm_entries(array)[id].hash);
 			has_more = true;
 			if (rule && !(rule->flags & NM_FLAG_WHITEOUT) && (!native_view || nm_rule_needs_readdir(node, rule))) {
+				cur_frag = nm_child_frag(entries[id].hash);
 				name_len = node->name_len;
 				memcpy(name_buf, nm_node_name(node), name_len);
 				v_ino = node->v_ino;
 				d_type = rule->flags & NM_FLAG_IS_DIR ? DT_DIR : rule->dtype;
-				do_emit = true;
 			}
-			if (id + 1 < (u32)array->count) next_frag = nm_child_frag(nm_entries(array)[id + 1].hash);
+			if (id + 1 < (u32)array->count) next_frag = nm_child_frag(entries[id + 1].hash);
 		}
 		rcu_read_unlock();
 		if (!has_more) break;
 
-		ctx->pos = nm_pack_pos(id, cur_frag);
-		if (do_emit && !dir_emit(ctx, name_buf, name_len, v_ino, d_type)) break;
+		if (name_len) {
+			ctx->pos = nm_pack_pos(id, cur_frag);
+			if (!dir_emit(ctx, name_buf, name_len, v_ino, d_type)) break;
+		}
 		ctx->pos = nm_pack_pos(id + 1, next_frag);
 	}
 }
