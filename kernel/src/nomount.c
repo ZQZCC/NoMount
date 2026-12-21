@@ -593,7 +593,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     if (res < 0 || proxy_ctx.stopped) return res;
     if (proxy_ctx.emitted) {
         struct inode *inode = file_inode(real_file);
-        if (proxy_ctx.dir_node || !nm_is_immutable_fs(inode->i_sb) || ctx->pos < i_size_read(inode)) return res;
+        if (!nm_is_immutable_fs(inode->i_sb) || ctx->pos < i_size_read(inode)) return res;
     }
     ctx->pos = nm_pack_pos(0, 0);
 
