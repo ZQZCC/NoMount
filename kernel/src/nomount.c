@@ -472,6 +472,11 @@ static bool nm_rule_needs_readdir(struct nm_node *node, struct nm_rule *rule)
     return !(node->flags & NM_NODE_NATIVE_FILE) || rule->dtype != DT_REG;
 }
 
+static inline u8 nm_filter_hint(const char *name, int len)
+{
+    return len + name[0] + name[len >> 1] + name[len - 1];
+}
+
 static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, int namelen, loff_t offset, u64 ino, unsigned int d_type)
 {
     struct nm_proxy_ctx *proxy = container_of(ctx, struct nm_proxy_ctx, ctx);
@@ -479,6 +484,8 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     NM_ACTOR_RET ret;
 
     if (proxy->dir_node && likely(namelen > 0)) {
+        u8 hint = READ_ONCE(proxy->dir_node->filter_hint);
+        if (hint && proxy->native_view && hint != nm_filter_hint(name, namelen)) goto emit;
         rcu_guard();
         struct nm_node *node = nm_find_child(proxy->dir_node, name, namelen);
         struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
@@ -488,6 +495,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
         }
     }
 
+emit:
     orig_ctx->pos = proxy->ctx.pos;
     ret = orig_ctx->actor(orig_ctx, name, namelen, offset, ino, d_type);
     proxy->ctx.pos = orig_ctx->pos;
@@ -597,7 +605,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
 
     struct nm_proxy_ctx proxy_ctx = {
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
-        .dir_node = native_view && !READ_ONCE(dir_node->filter_count) ? NULL : dir_node,
+        .dir_node = native_view && !smp_load_acquire(&dir_node->filter_count) ? NULL : dir_node,
         .fsuid = fsuid, .native_view = native_view,
     };
     res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
@@ -1597,8 +1605,10 @@ static bool nm_rules_need_readdir(struct nm_node *node, struct nm_rule_array *ru
 
 static void nm_adjust_readdir_counts(struct nm_node *parent, struct nm_node *node, int delta)
 {
-    if (!(node->flags & NM_NODE_NATIVE_ABSENT))
-        WRITE_ONCE(parent->filter_count, parent->filter_count + delta);
+    if (!(node->flags & NM_NODE_NATIVE_ABSENT)) {
+        if (delta > 0) WRITE_ONCE(parent->filter_hint, parent->filter_count ? 0 : nm_filter_hint(nm_node_name(node), node->name_len));
+        smp_store_release(&parent->filter_count, parent->filter_count + delta);
+    }
     WRITE_ONCE(parent->readdir_count, parent->readdir_count + delta);
 }
 
@@ -1617,7 +1627,7 @@ static void nm_publish_child_view_locked(struct nm_node *node, struct nm_child_a
     rcu_assign_pointer(node->children, children);
     if (!children) {
         WRITE_ONCE(node->readdir_count, 0);
-        WRITE_ONCE(node->filter_count, 0);
+        smp_store_release(&node->filter_count, 0);
         nm_put_pinned_path_locked(node);
     }
     if (old) kfree_rcu(old, rcu);

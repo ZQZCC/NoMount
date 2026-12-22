@@ -143,7 +143,7 @@ struct nm_node {
     u16 path_len;
     u16 name_len;
     u16 name_hash;
-    u8 flags;
+    u8 flags, filter_hint;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
