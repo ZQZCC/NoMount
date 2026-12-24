@@ -786,23 +786,26 @@ async function loadOptions() {
     const { errno, safeMode, isolated } = await readUiState();
     viewLoadState['view-options'] = errno === 0;
 
+    const bindSwitch = (sw, checked, cmdFor) => {
+        sw.checked = checked;
+        sw.onchange = async () => {
+            const on = sw.checked;
+            sw.disabled = true;
+            try {
+                if ((await exec(cmdFor(on))).errno) { sw.checked = !on; showToast('保存失败'); }
+            } finally { sw.disabled = false; }
+        };
+    };
+
     if (swSafe) {
-        swSafe.checked = safeMode;
-        swSafe.onchange = e => exec(e.target.checked ? `touch ${FILES.disable}` : `rm -f ${FILES.disable}`);
+        bindSwitch(swSafe, safeMode, on => on ? `mkdir -p ${NM_DATA} && touch ${FILES.disable}` : `rm -f ${FILES.disable}`);
     }
 
-    if (swIso && swIsoCard) {
-        if (errno === 0 && (isolated === '1' || isolated === '0')) {
-            swIsoCard.style.display = '';
-            swIso.checked = (isolated === '1');
-            swIso.onchange = async (e) => {
-                const isChecked = e.target.checked;
-                swIsoCard.dataset.busy = 'true';
-                await exec(`${NM_BIN} uid block_isolated ${isChecked ? 'on' : 'off'}`);
-                await exec(isChecked ? `touch ${FILES.isolated}` : `rm ${FILES.isolated}`);
-                delete swIsoCard.dataset.busy;
-            };
-        }
+    if (swIso && swIsoCard && errno === 0 && (isolated === '1' || isolated === '0')) {
+        swIsoCard.style.display = '';
+        bindSwitch(swIso, isolated === '1', on => on
+            ? `mkdir -p ${NM_DATA} && ${NM_BIN} uid block_isolated on && touch ${FILES.isolated}`
+            : `${NM_BIN} uid block_isolated off && rm -f ${FILES.isolated}`);
     }
 
     if (btnClearRules) {
@@ -813,7 +816,7 @@ async function loadOptions() {
                 if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime rules');
                 showToast('所有规则已清除！');
                 loadModules();
-            } catch { showToast('保存失败'); }
+            } catch { showToast('清除失败'); }
         };
     }
 
@@ -821,12 +824,12 @@ async function loadOptions() {
         btnClearUids.onclick = async () => {
             showToast('正在清除所有 UID...');
             try {
-                await writeExclusionsJson([]);
                 const clearResult = await exec(`${NM_BIN} uid clear`);
                 if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime UIDs');
+                await writeExclusionsJson([]);
                 showToast('所有 UID 已清除！');
                 loadExclusions();
-            } catch { showToast('保存失败'); }
+            } catch { showToast('清除失败'); }
         };
     }
 
@@ -834,13 +837,13 @@ async function loadOptions() {
         btnClearAll.onclick = async () => {
             showToast('正在清除所有规则和 UID...');
             try {
-                await writeExclusionsJson([]);
                 const clearResult = await exec(`${NM_BIN} clear all`);
                 if (clearResult.errno !== 0) throw new Error(clearResult.stderr || 'Failed to clear runtime rules');
+                await writeExclusionsJson([]);
                 showToast('所有规则和 UID 已清除！');
                 loadModules();
                 loadExclusions();
-            } catch { showToast('保存失败'); }
+            } catch { showToast('清除失败'); }
         };
     }
 }
@@ -998,12 +1001,8 @@ function initDelegationAndAttach() {
         const toggle = e.target.closest('.switch-input');
         if (!toggle) return;
         const labelContainer = toggle.closest('.custom-switch');
-        if (labelContainer.dataset.busy) {
-            e.preventDefault();
-            return;
-        }
         const card = toggle.closest('.module-card');
-        labelContainer.dataset.busy = 'true';
+        toggle.disabled = true;
         labelContainer.classList.add('switch-busy');
         const isChecked = toggle.checked;
 
@@ -1014,7 +1013,7 @@ function initDelegationAndAttach() {
             showToast(`Error: ${err.message}`);
         } finally {
             labelContainer.classList.remove('switch-busy');
-            delete labelContainer.dataset.busy;
+            toggle.disabled = false;
         }
     });
 
