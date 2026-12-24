@@ -188,14 +188,18 @@ elif [ "$LKM_RUNNING" = true ]; then
   if [ "$KO_RC" = 0 ]; then
     STAGED_FOR_REBOOT=true
     ui_print "  [+] New driver verified and staged for the next reboot."
-  elif [ "$KO_RC" = 2 ]; then
-    ui_print "  [*] No new KO shipped; keeping the running driver as is."
   else
-    ui_print "  [!] New driver failed verification; keeping the running one."
+    if [ "$KO_RC" = 2 ]; then
+      ui_print "  [*] No new KO shipped; keeping the running driver as is."
+    else
+      ui_print "  [!] New driver failed verification; keeping the running one."
+    fi
     if [ -f "$OLD_MODPATH/lkm/nomount.ko" ]; then
       mkdir -p "$MODPATH/lkm"
       cp "$OLD_MODPATH/lkm/nomount.ko" "$MODPATH/lkm/nomount.ko"
-      cp "$OLD_MODPATH/bin/nm" "$MODPATH/bin/nm" 2>/dev/null && set_perm "$MODPATH/bin/nm" 0 0 0755
+      if [ "$KO_RC" != 2 ]; then
+        cp "$OLD_MODPATH/bin/nm" "$MODPATH/bin/nm" 2>/dev/null && set_perm "$MODPATH/bin/nm" 0 0 0755
+      fi
     fi
   fi
 
