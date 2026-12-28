@@ -1069,7 +1069,7 @@ static ssize_t nm_write_iter(struct kiocb *iocb, struct iov_iter *from)
 static long nm_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct file *real_file = file->private_data;
-    if (!real_file || !real_file->f_op->unlocked_ioctl) return -ENOTTY;
+    if (!real_file || nm_is_immutable_fs(file_inode(file)->i_sb) || !real_file->f_op->unlocked_ioctl) return -ENOTTY;
     return real_file->f_op->unlocked_ioctl(real_file, cmd, arg);
 }
 
@@ -1077,7 +1077,7 @@ static long nm_unlocked_ioctl(struct file *file, unsigned int cmd, unsigned long
 static long nm_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct file *real_file = file->private_data;
-    if (!real_file || !real_file->f_op->compat_ioctl) return -ENOTTY;
+    if (!real_file || nm_is_immutable_fs(file_inode(file)->i_sb) || !real_file->f_op->compat_ioctl) return -ENOTTY;
     return real_file->f_op->compat_ioctl(real_file, cmd, arg);
 }
 #endif
