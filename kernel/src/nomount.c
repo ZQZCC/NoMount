@@ -499,9 +499,9 @@ static bool nm_rule_needs_readdir(struct nm_node *node, struct nm_rule *rule)
     return !(node->flags & NM_NODE_NATIVE_FILE) || rule->dtype != DT_REG;
 }
 
-static inline u8 nm_filter_hint(const char *name, int len)
+static inline u16 nm_filter_bit(const char *name, int len)
 {
-    return len + name[0] + name[len >> 1] + name[len - 1];
+    return 1U << ((len + name[0] + name[len >> 1] + name[len - 1]) & 15);
 }
 
 static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, int namelen, loff_t offset, u64 ino, unsigned int d_type)
@@ -511,8 +511,8 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     NM_ACTOR_RET ret;
 
     if (proxy->dir_node && likely(namelen > 0)) {
-        u8 hint = READ_ONCE(proxy->dir_node->filter_hint);
-        if (hint && proxy->native_view && hint != nm_filter_hint(name, namelen)) goto emit;
+        u16 mask = READ_ONCE(proxy->dir_node->filter_mask);
+        if (mask != 0xFFFF && proxy->native_view && !(mask & nm_filter_bit(name, namelen))) goto emit;
         rcu_guard();
         struct nm_node *node = nm_find_child(proxy->dir_node, name, namelen);
         struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
@@ -1777,7 +1777,10 @@ static bool nm_rules_need_readdir(struct nm_node *node, struct nm_rule_array *ru
 static void nm_adjust_readdir_counts(struct nm_node *parent, struct nm_node *node, int delta)
 {
     if (!(node->flags & NM_NODE_NATIVE_ABSENT)) {
-        if (delta > 0) WRITE_ONCE(parent->filter_hint, parent->filter_count ? 0 : nm_filter_hint(nm_node_name(node), node->name_len));
+        if (delta > 0) {
+            u16 mask = parent->filter_count ? parent->filter_mask : 0;
+            WRITE_ONCE(parent->filter_mask, mask | nm_filter_bit(nm_node_name(node), node->name_len));
+        }
         smp_store_release(&parent->filter_count, parent->filter_count + delta);
     }
     WRITE_ONCE(parent->readdir_count, parent->readdir_count + delta);

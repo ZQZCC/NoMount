@@ -141,9 +141,9 @@ struct nm_node {
     int readdir_count, filter_count;
     u32 path_hash;
     u16 path_len;
-    u16 name_len;
     u16 name_hash;
-    u8 flags, filter_hint;
+    u16 filter_mask;
+    u8 flags, name_len;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
