@@ -144,6 +144,7 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     inode->i_blocks = r_inode ? r_inode->i_blocks  : 8;
     inode->i_uid    = r_inode ? r_inode->i_uid     : GLOBAL_ROOT_UID;
     inode->i_gid    = r_inode ? r_inode->i_gid     : GLOBAL_ROOT_GID;
+    if (S_ISDIR(inode->i_mode)) set_nlink(inode, 2);
     inode->i_op     = (r_inode && !S_ISDIR(r_inode->i_mode)) ? &nm_file_iops : &nm_dir_iops;
 
     if (r_inode && !S_ISDIR(r_inode->i_mode))
@@ -155,8 +156,15 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     else
         inode->i_fop = &nm_dir_fops;
 
-    if (r_inode) {
+    if (nm_is_immutable_fs(inode->i_sb)) {
+        if (inode->i_sb->s_root)
+            nm_sync_inode_times(inode, d_backing_inode(inode->i_sb->s_root));
+    } else if (r_inode) {
         nm_sync_inode_times(inode, r_inode);
+    }
+
+    if (r_inode) {
+        inode->i_rdev = r_inode->i_rdev;
         inode->i_mapping = r_inode->i_mapping;
         if (nm_is_immutable_fs(inode->i_sb) || inode->i_sb->s_magic == EXT4_SUPER_MAGIC || inode->i_sb->s_magic == F2FS_SUPER_MAGIC || inode->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC)
             nm_init_inode_secctx(inode, r_inode);
@@ -1128,28 +1136,38 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 #endif
     struct inode *v_inode = d_backing_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
-    int res = 0;
+    int res;
 
     if (unlikely(!info)) return -EIO;
-    if (unlikely(!info->r_path.dentry))
+    if (nm_is_immutable_fs(v_inode->i_sb) || unlikely(!info->r_path.dentry)) {
+        if (info->r_inode)
+            nm_sync_inode_size(v_inode, info->r_inode);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
         generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
 #else
         generic_fillattr(IDMAP_CALL v_inode, stat);
 #endif
-    else
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
-        res = vfs_getattr_nosec(&info->r_path, stat);
-#else
-        res = vfs_getattr_nosec(&info->r_path, stat, request_mask, query_flags);
+        if (info->r_inode)
+            stat->blocks = info->r_inode->i_blocks;
+#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64 && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0) || defined(NM_HAS_GETATTR_REQUEST_MASK))
+        if (v_inode->i_sb->s_magic == EROFS_SUPER_MAGIC_V1) {
+            stat->attributes |= STATX_ATTR_IMMUTABLE;
+            stat->attributes_mask |= (STATX_ATTR_IMMUTABLE | STATX_ATTR_COMPRESSED);
+        }
 #endif
+        return 0;
+    }
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
+    res = vfs_getattr_nosec(&info->r_path, stat);
+#else
+    res = vfs_getattr_nosec(&info->r_path, stat, request_mask, query_flags);
+#endif
     if (likely(res == 0)) {
         stat->ino = v_inode->i_ino;
         stat->dev = v_inode->i_sb->s_dev;
         stat->mode = nm_visible_mode(stat->mode);
     }
-    
     return res;
 }
 
