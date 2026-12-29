@@ -711,7 +711,8 @@ static int nm_emit_virtual_children(struct file *file, struct dir_context *ctx, 
     if (new_base && new_base != st->base_pos)
         *st = (struct nm_cursor_state){ .base_pos = new_base };
 
-    u32 id = new_base ? 0 : (u32)(ctx->pos - st->base_pos);
+    loff_t base = st->base_pos;
+    u32 id = new_base ? 0 : (u32)(ctx->pos - base);
     if (st->frag) {
         rcu_guard();
         struct nm_child_array *array = rcu_dereference(dir_node->children);
@@ -744,7 +745,7 @@ static int nm_emit_virtual_children(struct file *file, struct dir_context *ctx, 
                 name_len = node->name_len;
                 memcpy(name_buf, nm_node_name(node), name_len);
                 v_ino = node->v_ino;
-                d_type = rule->flags & NM_FLAG_IS_DIR ? DT_DIR : rule->dtype;
+                d_type = rule->dtype;
             }
         }
         rcu_read_unlock();
@@ -754,7 +755,7 @@ static int nm_emit_virtual_children(struct file *file, struct dir_context *ctx, 
         if (!has_cursor && !alloc && !(alloc = kmalloc(sizeof(*alloc), GFP_KERNEL)))
             return -ENOMEM;
         dirty = true;
-        ctx->pos = st->base_pos + id;
+        ctx->pos = base + id;
         if (!dir_emit(ctx, name_buf, name_len, v_ino, d_type)) {
             st->frag = cur_frag;
             st->phase = NM_CURSOR_VIRTUAL;
@@ -763,7 +764,7 @@ static int nm_emit_virtual_children(struct file *file, struct dir_context *ctx, 
     }
 
     if (dirty) {
-        ctx->pos = st->base_pos + id;
+        ctx->pos = base + id;
         st->max_emitted = max(st->max_emitted, id);
         if (inline_cur) nm_cursor_pack(file, st);
         else nm_cursor_commit(file, alloc, st);
@@ -1954,7 +1955,7 @@ static void nm_resolve_anchor_locked(struct nm_node *node)
 
 static struct nm_rule_array nm_virtual_parent_rules = {
     .count = 1,
-    .rules = { { .flags = NM_FLAG_IS_DIR | NM_FLAG_VIRTUAL_DIR } },
+    .rules = { { .flags = NM_FLAG_IS_DIR | NM_FLAG_VIRTUAL_DIR, .dtype = DT_DIR } },
 };
 
 static void nm_publish_rules_locked(struct nm_node *node, struct nm_rule_array *array, struct nm_rule_array *old)
@@ -2130,7 +2131,6 @@ static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsi
     bool backed = !(flags & (NM_FLAG_WHITEOUT | NM_FLAG_VIRTUAL_DIR));
     if ((flags & NM_FLAG_NOFOLLOW) && (!backed || (flags & NM_FLAG_OPAQUE))) return -EINVAL;
     if (backed && !r_path) return -EINVAL;
-    if (flags & NM_FLAG_VIRTUAL_DIR) flags |= NM_FLAG_IS_DIR;
 
     memset(out, 0, sizeof(*out));
     out->flags = flags & ~NM_FLAG_NOFOLLOW;
@@ -2156,8 +2156,8 @@ static int nm_prepare_rule(const char *r_path, u32 flags, unsigned int uid, unsi
             return err;
         }
         out->dtype = nm_mode_to_dtype(inode->i_mode);
-        if (out->dtype == DT_DIR) out->flags |= NM_FLAG_IS_DIR;
-    }
+    } else if (flags & NM_FLAG_VIRTUAL_DIR) out->dtype = DT_DIR;
+    if (out->dtype == DT_DIR) out->flags |= NM_FLAG_IS_DIR;
     return 0;
 }
 
@@ -2447,7 +2447,7 @@ static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid,
         array->rules[pos] = (struct nm_rule){
             .target_uid = uid, .uid_end = uid_end,
             .deny_start = deny_start, .deny_end = deny_end,
-            .flags = NM_FLAG_IS_DIR | NM_FLAG_VIRTUAL_DIR,
+            .flags = NM_FLAG_IS_DIR | NM_FLAG_VIRTUAL_DIR, .dtype = DT_DIR,
         };
     for (int i = pos + 1, j = pos + stub_virtual; i < old->count; i++, j++) nm_copy_rule(&array->rules[j], &old->rules[i]);
     array->uid_count = new_count - (!array->rules[0].target_uid && !array->rules[0].uid_end);
