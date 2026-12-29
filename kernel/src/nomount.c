@@ -144,17 +144,18 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     inode->i_blocks = r_inode ? r_inode->i_blocks  : 8;
     inode->i_uid    = r_inode ? r_inode->i_uid     : GLOBAL_ROOT_UID;
     inode->i_gid    = r_inode ? r_inode->i_gid     : GLOBAL_ROOT_GID;
-    if (S_ISDIR(inode->i_mode)) set_nlink(inode, 2);
-    inode->i_op     = (r_inode && !S_ISDIR(r_inode->i_mode)) ? &nm_file_iops : &nm_dir_iops;
-
-    if (r_inode && !S_ISDIR(r_inode->i_mode))
+    if (S_ISDIR(inode->i_mode)) {
+        set_nlink(inode, 2);
+        inode->i_op = &nm_dir_iops;
+        inode->i_fop = &nm_dir_fops;
+    } else {
+        inode->i_op = &nm_file_iops;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
         inode->i_fop = (r_inode->i_fop && r_inode->i_fop->mmap_prepare) ? &nm_file_fops_mmap_prepare : &nm_file_fops;
 #else
         inode->i_fop = &nm_file_fops;
 #endif
-    else
-        inode->i_fop = &nm_dir_fops;
+    }
 
     if (nm_is_immutable_fs(inode->i_sb)) {
         if (inode->i_sb->s_root)
@@ -772,12 +773,28 @@ static int nm_emit_virtual_children(struct file *file, struct dir_context *ctx, 
     return 0;
 }
 
+static int nm_iterate_backing(struct file *file, struct file *real_file, struct dir_context *ctx, const struct file_operations *fop)
+{
+    struct inode *inode = file_inode(real_file);
+    bool shared = fop->iterate_shared != NULL;
+    int ret;
+
+    if (file == real_file) return nm_call_iterate(file, ctx, fop);
+    if (shared) down_read_nested(&inode->i_rwsem, I_MUTEX_CHILD);
+    else inode_lock_nested(inode, I_MUTEX_CHILD);
+    ret = IS_DEADDIR(inode) ? -ENOENT : nm_call_iterate(real_file, ctx, fop);
+    if (shared) inode_unlock_shared(inode);
+    else inode_unlock(inode);
+    return ret;
+}
+
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
                            struct nm_node *dir_node, struct file *real_file, struct nm_cursor_state *st)
 {
     bool native_view = real_file == file;
     uid_t fsuid = current_fsuid().val;
     bool uid_blocked = nm_is_uid_blocked(fsuid);
+    loff_t prev;
     int res;
 
     if (unlikely(uid_blocked && !native_view))
@@ -789,14 +806,17 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         return nm_emit_virtual_children(file, ctx, dir_node, fsuid, real_file, 2, st);
     }
     if (unlikely(uid_blocked || !dir_node))
-        return nm_call_iterate(real_file, ctx, fop);
+        return nm_iterate_backing(file, real_file, ctx, fop);
 
     struct nm_proxy_ctx proxy_ctx = {
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
         .dir_node = native_view && !smp_load_acquire(&dir_node->filter_count) ? NULL : dir_node,
         .fsuid = fsuid, .native_view = native_view,
     };
-    res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
+    do {
+        prev = proxy_ctx.ctx.pos;
+        res = nm_iterate_backing(file, real_file, &proxy_ctx.ctx, fop);
+    } while (!res && !proxy_ctx.emitted && prev != proxy_ctx.ctx.pos);
     ctx->pos = proxy_ctx.ctx.pos;
     if (res < 0 || proxy_ctx.stopped) return res;
     if (proxy_ctx.emitted && !nm_native_readdir_eof(file_inode(real_file), ctx->pos)) return res;
