@@ -7,6 +7,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/security.h>
+#include <linux/posix_acl.h>
 #include "nomount.h"
 
 /*** Helpers ***/
@@ -165,6 +166,9 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
     }
 
     if (r_inode) {
+#if defined(CONFIG_FS_POSIX_ACL) && LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+        inode->i_acl = inode->i_default_acl = ACL_DONT_CACHE;
+#endif
         inode->i_rdev = r_inode->i_rdev;
         inode->i_mapping = r_inode->i_mapping;
         if (nm_is_immutable_fs(inode->i_sb) || inode->i_sb->s_magic == EXT4_SUPER_MAGIC || inode->i_sb->s_magic == F2FS_SUPER_MAGIC || inode->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC)
@@ -1199,6 +1203,31 @@ static int nm_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 }
 
 /** Inode operations **/
+#ifdef CONFIG_FS_POSIX_ACL
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+static struct posix_acl *nm_get_acl(struct inode *inode, int type, bool rcu)
+#else
+static struct posix_acl *nm_get_acl(struct inode *inode, int type)
+#endif
+{
+    struct nm_inode_info *info = READ_ONCE(inode->i_private);
+    struct inode *real = info ? info->r_inode : NULL;
+
+    if (!real || !IS_POSIXACL(real)) return NULL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+    if (rcu) {
+        struct posix_acl *acl = get_cached_acl_rcu(real, type);
+        return is_uncached_acl(acl) ? ERR_PTR(-ECHILD) : acl;
+    }
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+    return get_inode_acl(real, type);
+#else
+    return get_acl(real, type);
+#endif
+}
+#endif
+
 static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
 {
     struct nm_inode_info *info = d_backing_inode(dentry)->i_private;
@@ -1486,6 +1515,11 @@ static const struct file_operations nm_file_fops = {
 };
 
 static const struct inode_operations nm_file_iops = {
+#if defined(CONFIG_FS_POSIX_ACL) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+    .get_inode_acl = nm_get_acl,
+#elif defined(CONFIG_FS_POSIX_ACL)
+    .get_acl = nm_get_acl,
+#endif
     .getattr = nm_getattr,
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
@@ -1506,6 +1540,11 @@ static const struct file_operations nm_dir_fops = {
 
 static const struct inode_operations nm_dir_iops = {
     .lookup = nm_dir_lookup,
+#if defined(CONFIG_FS_POSIX_ACL) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+    .get_inode_acl = nm_get_acl,
+#elif defined(CONFIG_FS_POSIX_ACL)
+    .get_acl = nm_get_acl,
+#endif
     .getattr = nm_getattr,
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
