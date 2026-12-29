@@ -9,6 +9,9 @@
 #include <linux/security.h>
 #include <linux/posix_acl.h>
 #include "nomount.h"
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+#include <linux/fileattr.h>
+#endif
 
 /*** Helpers ***/
 
@@ -1228,6 +1231,21 @@ static struct posix_acl *nm_get_acl(struct inode *inode, int type)
 }
 #endif
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+static int nm_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
+#else
+static int nm_fileattr_get(struct dentry *dentry, struct fileattr *fa)
+#endif
+{
+    struct inode *inode = d_inode(dentry);
+    struct nm_inode_info *info = inode->i_private;
+
+    if (!info || !info->r_path.dentry || nm_is_immutable_fs(inode->i_sb)) return -ENOIOCTLCMD;
+    return vfs_fileattr_get(info->r_path.dentry, fa);
+}
+#endif
+
 static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
 {
     struct nm_inode_info *info = d_backing_inode(dentry)->i_private;
@@ -1236,6 +1254,17 @@ static ssize_t nm_listxattr(struct dentry *dentry, char *buffer, size_t size)
     if (unlikely(!info)) return -EIO;
     if (!(r_inode = info->r_inode) || !r_inode->i_op->listxattr) return 0;
     return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
+}
+
+static void nm_sync_inode_bytes(struct inode *v_inode, struct inode *r_inode)
+{
+    loff_t bytes;
+
+    if (likely(READ_ONCE(v_inode->i_blocks) == READ_ONCE(r_inode->i_blocks) && READ_ONCE(v_inode->i_bytes) == READ_ONCE(r_inode->i_bytes))) return;
+    bytes = inode_get_bytes(r_inode);
+    spin_lock(&v_inode->i_lock);
+    inode_set_bytes(v_inode, bytes);
+    spin_unlock(&v_inode->i_lock);
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
@@ -1249,19 +1278,20 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 #endif
     struct inode *v_inode = d_backing_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
+    bool immutable = nm_is_immutable_fs(v_inode->i_sb);
     int res;
 
     if (unlikely(!info)) return -EIO;
-    if (nm_is_immutable_fs(v_inode->i_sb) || unlikely(!info->r_path.dentry)) {
-        if (info->r_inode)
-            nm_sync_inode_size(v_inode, info->r_inode);
+    if (info->r_inode && (immutable || S_ISREG(v_inode->i_mode))) {
+        nm_sync_inode_size(v_inode, info->r_inode);
+        nm_sync_inode_bytes(v_inode, info->r_inode);
+    }
+    if (immutable || unlikely(!info->r_path.dentry)) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
         generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
 #else
         generic_fillattr(IDMAP_CALL v_inode, stat);
 #endif
-        if (info->r_inode)
-            stat->blocks = info->r_inode->i_blocks;
 #if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64 && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0) || defined(NM_HAS_GETATTR_REQUEST_MASK))
         if (v_inode->i_sb->s_magic == EROFS_SUPER_MAGIC_V1) {
             stat->attributes |= STATX_ATTR_IMMUTABLE;
@@ -1515,6 +1545,9 @@ static const struct file_operations nm_file_fops = {
 };
 
 static const struct inode_operations nm_file_iops = {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 13, 0)
+    .fileattr_get = nm_fileattr_get,
+#endif
 #if defined(CONFIG_FS_POSIX_ACL) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
     .get_inode_acl = nm_get_acl,
 #elif defined(CONFIG_FS_POSIX_ACL)
