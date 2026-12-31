@@ -20,7 +20,7 @@
 
 #define NOMOUNT_BASE_VERSION "24"
 #ifdef NOMOUNT_COMMIT_COUNT
-    #define NOMOUNT_VERSION ""NOMOUNT_BASE_VERSION" ("NOMOUNT_COMMIT_COUNT")"
+    #define NOMOUNT_VERSION NOMOUNT_BASE_VERSION " (" NOMOUNT_COMMIT_COUNT ")"
 #else
     #define NOMOUNT_VERSION NOMOUNT_BASE_VERSION
 #endif
@@ -65,7 +65,7 @@ static bool nm_shutdown_released;
 static void nm_reclaim(struct work_struct *work);
 static DECLARE_WORK(nm_reclaim_work, nm_reclaim);
 
-/* * Helpers to dynamically calculate the memory address of the strings / structs */
+/* Helpers to dynamically calculate the memory address of the strings / structs */
 #define nm_node_name(node) ((node)->path + (node)->path_len - (node)->name_len)
 
 struct nm_dir_ops {
@@ -181,13 +181,18 @@ static inline u32 nm_child_bucket(struct nm_child_array *arr, u32 hash)
     return (hash >> 5) & (arr->bucket_slots - 2);
 }
 
+static __always_inline u32 nm_child_frag(u32 hash)
+{
+    return (hash >> 16) & 0xFFFF;
+}
+
 struct nm_uid_array {
     struct rcu_head rcu;
     int count;
     uid_t uids[];
 };
 
-/*** Operaction Vectors ***/
+/*** Operation Vectors ***/
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 static const struct file_operations nm_file_fops_mmap_prepare;
 #endif
@@ -205,14 +210,9 @@ static void nm_hijacked_put_super(struct super_block *sb);
 static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool injected);
 static void nm_unhook_superblock_locked(struct nm_sop *nm_sop);
 static void nm_node_put(struct nm_node *node);
-static void nm_retire_array_locked(struct nm_rule_array *arr);
 static void nm_shutdown_release(void);
 static int nm_del_rule_locked(const char *path, u16 len, unsigned int uid, unsigned int uid_end, unsigned int deny_start, unsigned int deny_end);
 static void nm_clear_state(int clear_flags);
-
-static __always_inline u32 nm_child_frag(u32 hash) {
-    return (hash >> 16) & 0xFFFF;
-}
 
 /* ============================ */
 /* NOMOUNT PAYLOAD PROTOCOL     */
@@ -267,7 +267,7 @@ struct nm_del_hdr {
     u16 reserved;
 };
 
-/* * Compat macros * */
+/* Compat macros */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
     #define IDMAP_PATH(path) mnt_idmap((path).mnt),
     #define IDMAP_ARG struct mnt_idmap *idmap,
@@ -277,15 +277,29 @@ struct nm_del_hdr {
     #define IDMAP_ARG struct user_namespace *mnt_userns,
     #define IDMAP_CALL mnt_userns,
 #else
-    #define IDMAP_PATH(path)/* Nothing */
+    #define IDMAP_PATH(path) /* Nothing */
     #define IDMAP_ARG /* Nothing */
     #define IDMAP_CALL /* Nothing */
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0) || defined(NM_HAS_GETATTR_REQUEST_MASK)
+    #define NM_HAS_STATX_GETATTR 1
+#else
+    #define NM_HAS_STATX_GETATTR 0
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
     #define NM_FILLATTR_MASK request_mask,
 #else
     #define NM_FILLATTR_MASK /* Nothing */
+#endif
+
+#if defined(CONFIG_FS_POSIX_ACL) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+    #define NM_GET_ACL_OP .get_inode_acl = nm_get_acl,
+#elif defined(CONFIG_FS_POSIX_ACL)
+    #define NM_GET_ACL_OP .get_acl = nm_get_acl,
+#else
+    #define NM_GET_ACL_OP
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
@@ -369,7 +383,6 @@ static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_ino
 
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
 {
-    if (!r_inode) return;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
     v_inode->i_atime_sec = r_inode->i_atime_sec;
     v_inode->i_atime_nsec = r_inode->i_atime_nsec;
@@ -386,6 +399,15 @@ static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_in
     v_inode->i_mtime = r_inode->i_mtime;
     v_inode->i_ctime = r_inode->i_ctime;
 #endif
+}
+
+static inline bool nm_has_iterate(const struct file_operations *fop)
+{
+    return fop && (fop->iterate_shared
+#if NM_HAS_ITERATE
+        || fop->iterate
+#endif
+    );
 }
 
 static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, const struct file_operations *fop)
@@ -434,9 +456,7 @@ static inline struct nm_sop *nm_get_nm_sop(const struct super_operations *sop) {
 #define NM_DOP_INITIALIZING ((const struct dentry_operations *)1L)
 static inline const struct dentry_operations *nm_get_orig_dops(struct nm_dir_ops *iop)
 {
-    const struct dentry_operations *dops;
-    if (!iop) return NULL;
-    dops = smp_load_acquire(&iop->orig_dops);
+    const struct dentry_operations *dops = smp_load_acquire(&iop->orig_dops);
     return (dops == NM_DOP_INITIALIZING) ? NULL : dops;
 }
 
@@ -455,7 +475,7 @@ static inline bool nm_inode_is_virtual(struct inode *inode) {
     return inode->i_op == &nm_file_iops || inode->i_op == &nm_dir_iops;
 }
 
-static bool nm_is_our_dops(struct nm_dir_ops *iop, const struct dentry_operations *dop) {
+static inline bool nm_is_our_dops(struct nm_dir_ops *iop, const struct dentry_operations *dop) {
     return dop == &nm_dops || (iop && dop == &iop->fake_dops);
 }
 
@@ -476,7 +496,7 @@ static inline bool nm_fscrypt_has_encryption_key(struct inode *inode)
 #endif
 }
 
-static bool nm_can_read_direct(struct file *file, struct inode *r_inode)
+static inline bool nm_can_read_direct(struct file *file, struct inode *r_inode)
 {
     if ((file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY) return false;
 #ifdef IS_VERITY
@@ -493,7 +513,7 @@ static inline bool nm_is_immutable_fs(struct super_block *sb)
     return sb->s_magic == SQUASHFS_MAGIC;
 }
 
-static bool nm_is_direct_fs_supported(struct super_block *sb)
+static inline bool nm_is_direct_fs_supported(struct super_block *sb)
 {
     unsigned long m = sb->s_magic;
     return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == RAMFS_MAGIC || nm_is_immutable_fs(sb);
@@ -505,7 +525,7 @@ static inline bool nm_backing_exact_names(struct inode *dir)
     return (m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && !IS_CASEFOLDED(dir);
 }
 
-static bool nm_is_native_fs_supported(struct super_block *sb)
+static inline bool nm_is_native_fs_supported(struct super_block *sb)
 {
     unsigned long m = sb->s_magic;
     return nm_is_immutable_fs(sb) || ((m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && sb_rdonly(sb));
@@ -527,7 +547,7 @@ static inline bool nm_native_readdir_eof(struct inode *inode, loff_t pos)
     }
 }
 
-static bool nm_is_pseudo_fs(struct super_block *sb)
+static inline bool nm_is_pseudo_fs(struct super_block *sb)
 {
     switch (sb->s_magic) {
     case PROC_SUPER_MAGIC:
@@ -548,7 +568,7 @@ static bool nm_is_pseudo_fs(struct super_block *sb)
     }
 }
 
-static bool nm_is_kernfs(struct super_block *sb)
+static inline bool nm_is_kernfs(struct super_block *sb)
 {
     switch (sb->s_magic) {
     case SYSFS_MAGIC:
