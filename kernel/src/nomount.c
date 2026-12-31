@@ -32,9 +32,14 @@ static __always_inline bool nm_is_uid_blocked_rcu(uid_t uid)
     return unlikely((arr = rcu_dereference(nm_uids))) && nm_uid_array_has(arr, uid);
 }
 
+static __always_inline bool nm_uid_filter_active(void)
+{
+    return READ_ONCE(nm_block_isolated_uids) || rcu_access_pointer(nm_uids);
+}
+
 static __always_inline bool nm_is_uid_blocked(uid_t uid)
 {
-    if (likely(!READ_ONCE(nm_block_isolated_uids) && !rcu_access_pointer(nm_uids))) return false;
+    if (likely(!nm_uid_filter_active())) return false;
     rcu_guard();
     return nm_is_uid_blocked_rcu(uid);
 }
@@ -59,9 +64,8 @@ static bool nm_rules_overlap(const struct nm_rule *a, const struct nm_rule *b)
     return !(b->deny_start && b->deny_start <= lo && b->deny_end >= hi);
 }
 
-static struct nm_rule *nm_select_rule(struct nm_node *node, unsigned int uid)
+static struct nm_rule *nm_rule_for_uid(struct nm_rule_array *arr, unsigned int uid)
 {
-    struct nm_rule_array *arr = rcu_dereference_check(node->rules, lockdep_is_held(&nm_mutex));
     struct nm_rule *fallback = NULL;
     if (!arr) return NULL;
     if (!arr->uid_count) return arr->rules;
@@ -77,6 +81,11 @@ static struct nm_rule *nm_select_rule(struct nm_node *node, unsigned int uid)
         r++;
     }
     return fallback;
+}
+
+static inline struct nm_rule *nm_select_rule(struct nm_node *node, unsigned int uid)
+{
+    return nm_rule_for_uid(rcu_dereference_check(node->rules, lockdep_is_held(&nm_mutex)), uid);
 }
 
 static struct nm_node *nm_find_child(struct nm_node *parent, const char *name, size_t len)
@@ -111,7 +120,6 @@ static bool nm_resolve_rule_from_node(struct nm_node *node, uid_t fsuid, struct 
     out->flags = rule->flags;
     out->v_ino = node->v_ino;
     out->r_path = rule->r_path;
-    out->key = (unsigned long)node;
     out->node = (rule->flags & NM_FLAG_WHITEOUT) ? NULL : node;
     if (out->node) atomic_inc(&out->node->refs);
     if (out->r_path.dentry) path_get(&out->r_path);
@@ -221,13 +229,12 @@ static bool nm_rebound_dir(struct dentry *dentry, struct dentry *old)
     return match;
 }
 
-static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule)
+static bool nm_binding_matches_rule(struct inode *inode, struct nm_inode_info *info, const struct nm_rule *rule)
 {
-    struct nm_inode_info *info = READ_ONCE(inode->i_private);
     struct dentry *d;
     struct inode *r_inode;
 
-    if (!info || info->backing_child || inode->i_op != &nm_file_iops || info->opaque)
+    if (!info || !info->node || inode->i_op != &nm_file_iops || info->opaque)
         return false;
     r_inode = info->r_inode;
     if (!r_inode || !r_inode->i_nlink)
@@ -351,15 +358,15 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     struct inode *inode = READ_ONCE(dentry->d_inode);
     bool virtual = inode && nm_inode_is_virtual(inode);
     struct nm_dir_ops *iop = NULL;
-    struct nm_rule *rule;
-    bool has_rule = false, match_rule = false, uid_blocked = false;
-    uid_t fsuid;
+    struct nm_rule_array *arr;
+    struct nm_rule *rule = NULL;
+    bool match_rule = false;
 
     if (unlikely(!parent_inode)) return 1;
     if ((flags & LOOKUP_RENAME_TARGET) && virtual)
         return (flags & LOOKUP_RCU) ? -ECHILD : -EPERM;
 
-    rcu_read_lock();
+    if (!(flags & LOOKUP_RCU)) rcu_read_lock();
     const struct inode_operations *parent_iop = rcu_dereference(parent_inode->i_op);
     if (parent_iop == &nm_dir_iops) {
         struct nm_inode_info *pinfo = rcu_dereference(parent_inode->i_private);
@@ -370,10 +377,19 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
     struct nm_inode_info *bound = virtual ? rcu_dereference(inode->i_private) : NULL;
     struct nm_node *node = bound ? bound->node : NULL;
-    if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !rcu_access_pointer(node->rules))
+    bool inherit = bound && !node;
+    if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !(arr = rcu_dereference(node->rules))) {
         node = nm_find_child(parent_node, name->name, name->len);
-    if (node && !(uid_blocked = nm_is_uid_blocked_rcu((fsuid = current_fsuid().val))) && (rule = nm_select_rule(node, fsuid))) {
-        has_rule = true;
+        arr = node ? rcu_dereference(node->rules) : NULL;
+    }
+    if (arr && !arr->uid_count && !nm_uid_filter_active()) {
+        rule = arr->rules;
+    } else if (arr || inherit) {
+        uid_t fsuid = current_fsuid().val;
+        if (nm_is_uid_blocked_rcu(fsuid)) inherit = false;
+        else rule = nm_rule_for_uid(arr, fsuid);
+    }
+    if (rule) {
         if (rule->flags & NM_FLAG_WHITEOUT)
             match_rule = !inode;
         else if (virtual) {
@@ -383,19 +399,19 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
                              (bound->r_path.dentry == rule->r_path.dentry || nm_rebound_dir(bound->r_path.dentry, rule->r_path.dentry)) &&
                              nm_inode_matches_attrs(inode, bound->r_inode);
             else
-                match_rule = nm_binding_matches_rule(inode, rule);
+                match_rule = nm_binding_matches_rule(inode, bound, rule);
         }
     }
 
-    if (!has_rule && !virtual) {
+    if (!rule && !virtual) {
         const struct dentry_operations *orig = iop && READ_ONCE(dentry->d_op) == &iop->fake_dops ? nm_get_orig_dops(iop) : NULL;
-        rcu_read_unlock();
+        if (!(flags & LOOKUP_RCU)) rcu_read_unlock();
         return nm_call_orig_revalidate(orig, parent_inode, name, dentry, flags);
     }
-    rcu_read_unlock();
+    if (!(flags & LOOKUP_RCU)) rcu_read_unlock();
 
     if (match_rule) return 1;
-    if (!has_rule && bound && bound->backing_child && !uid_blocked && (node || !nm_is_uid_blocked(current_fsuid().val)))
+    if (!rule && inherit)
         return nm_revalidate_backing_child(parent_inode, inode, name, dentry, bound, flags);
     return nm_drop_dentry(dentry, flags);
 }
@@ -470,15 +486,16 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
 
     if (rule_info->flags & NM_FLAG_WHITEOUT) goto negative_dentry;
     if (flags & LOOKUP_RENAME_TARGET) { res = ERR_PTR(-EPERM); goto out; }
-    if (rule_info->r_path.dentry && !rule_info->backing_child) {
+    if (rule_info->r_path.dentry && rule_info->node) {
         int err = nm_rebind_path(rule_info);
         if (err == -ENOENT) goto negative_dentry;
         if (err) { res = ERR_PTR(err); goto out; }
     }
 
-    bool private_dir = rule_info->backing_child && S_ISDIR(d_inode(rule_info->r_path.dentry)->i_mode);
+    bool private_dir = !rule_info->node && S_ISDIR(d_inode(rule_info->r_path.dentry)->i_mode);
+    unsigned long key = (unsigned long)rule_info->node ?: (unsigned long)rule_info->r_path.dentry;
     inode = private_dir ? new_inode(dir->i_sb) :
-            iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
+            iget5_locked(dir->i_sb, key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
     if (!inode) goto out;
 
     if (private_dir || nm_inode_is_new(inode)) {
@@ -490,7 +507,6 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         *info = (struct nm_inode_info){
             .r_path = rule_info->r_path, .node = rule_info->node,
             .opaque = rule_info->flags & NM_FLAG_OPAQUE,
-            .backing_child = rule_info->backing_child,
         };
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
         if (!private_dir) unlock_new_inode(inode);
@@ -854,7 +870,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
 static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
     const struct inode_operations *orig_iop;
-    struct nm_rule_info rule_info = {0};
+    struct nm_rule_info rule_info;
     struct nm_dir_ops *nm_iop = NULL;
     struct dentry *res, *target;
     bool found = false, has_node = false;
@@ -1369,7 +1385,7 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
 static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 {
     struct nm_inode_info *info = dir->i_private;
-    struct nm_rule_info rule_info = {0};
+    struct nm_rule_info rule_info;
     struct inode *r_dir;
     uid_t fsuid;
     bool found = false;
@@ -1404,8 +1420,6 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
         rule_info = (struct nm_rule_info){
             .r_path = { .mnt = info->r_path.mnt },
             .v_ino = d_inode(backing)->i_ino,
-            .key = (unsigned long)backing,
-            .backing_child = true,
         };
         path_get(&rule_info.r_path);
         rule_info.r_path.dentry = backing;
