@@ -215,38 +215,32 @@ static bool nm_inode_matches_attrs(struct inode *inode, struct inode *r_inode)
     return !r_inode || nm_inode_is_new(inode) || (inode->i_mode == nm_visible_mode(r_inode->i_mode) && uid_eq(inode->i_uid, r_inode->i_uid) && gid_eq(inode->i_gid, r_inode->i_gid));
 }
 
-static bool nm_rebound_dir(struct dentry *dentry, struct dentry *old)
+static bool nm_rebound_dentry(struct dentry *dentry, struct dentry *old)
 {
-    unsigned int hash;
-    bool match;
+    struct inode *old_inode;
+    struct dentry *parent;
+    const char *oname, *dname;
+    unsigned int oseq, dseq, len;
 
     if (!dentry || !old || d_mountpoint(dentry) || (READ_ONCE(dentry->d_flags) & DCACHE_OP_REVALIDATE))
         return false;
-    spin_lock(&old->d_lock);
-    match = (!d_inode(old) || !READ_ONCE(d_inode(old)->i_nlink)) &&
-            nm_backing_name_matches(dentry, old->d_parent, &old->d_name, &hash);
-    spin_unlock(&old->d_lock);
-    return match;
-}
-
-static bool nm_binding_matches_rule(struct inode *inode, struct nm_inode_info *info, const struct nm_rule *rule)
-{
-    struct dentry *d;
-    struct inode *r_inode;
-
-    if (!info || !info->node || inode->i_op != &nm_file_iops || info->opaque)
+    if ((old_inode = READ_ONCE(old->d_inode)) && READ_ONCE(old_inode->i_nlink))
         return false;
-    r_inode = info->r_inode;
-    if (!r_inode || !r_inode->i_nlink)
+
+    oseq = raw_seqcount_begin(&old->d_seq);
+    parent = READ_ONCE(old->d_parent);
+    len = READ_ONCE(old->d_name.len);
+    oname = READ_ONCE(old->d_name.name);
+
+    dseq = raw_seqcount_begin(&dentry->d_seq);
+    dname = READ_ONCE(dentry->d_name.name);
+    if (READ_ONCE(dentry->d_parent) != parent || d_unlinked(dentry) || READ_ONCE(dentry->d_name.len) != len)
         return false;
-    d = READ_ONCE(info->r_path.dentry);
-    if (d != rule->r_path.dentry) {
-        struct dentry *rd = rule->r_path.dentry;
-        if (d->d_parent != rd->d_parent || d->d_name.len != rd->d_name.len ||
-            memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len))
-            return false;
-    }
-    return nm_inode_matches_attrs(inode, r_inode);
+    if (read_seqcount_retry(&old->d_seq, oseq) || read_seqcount_retry(&dentry->d_seq, dseq))
+        return false;
+
+    return !memcmp(dname, oname, len) &&
+           !read_seqcount_retry(&old->d_seq, oseq) && !read_seqcount_retry(&dentry->d_seq, dseq);
 }
 
 /** RCU node/inode lifecycle **/
@@ -393,15 +387,14 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
     if (rule) {
         if (rule->flags & NM_FLAG_WHITEOUT)
             match_rule = !inode;
-        else if (virtual) {
-            if (rule->flags & NM_FLAG_IS_DIR)
-                match_rule = bound && bound->node == node && bound->opaque == !!(rule->flags & NM_FLAG_OPAQUE) &&
-                             (!bound->r_inode || READ_ONCE(bound->r_inode->i_nlink)) && bound->r_path.mnt == rule->r_path.mnt &&
-                             (bound->r_path.dentry == rule->r_path.dentry || nm_rebound_dir(bound->r_path.dentry, rule->r_path.dentry)) &&
-                             nm_inode_matches_attrs(inode, bound->r_inode);
-            else
-                match_rule = nm_binding_matches_rule(inode, bound, rule);
-        }
+        else if (bound)
+            match_rule = bound->node == node &&
+                         inode->i_op == ((rule->flags & NM_FLAG_IS_DIR) ? &nm_dir_iops : &nm_file_iops) &&
+                         bound->opaque == !!(rule->flags & NM_FLAG_OPAQUE) &&
+                         (!bound->r_inode || READ_ONCE(bound->r_inode->i_nlink)) &&
+                         bound->r_path.mnt == rule->r_path.mnt &&
+                         (bound->r_path.dentry == rule->r_path.dentry || nm_rebound_dentry(bound->r_path.dentry, rule->r_path.dentry)) &&
+                         nm_inode_matches_attrs(inode, bound->r_inode);
     }
 
     if (!rule && !virtual) {
