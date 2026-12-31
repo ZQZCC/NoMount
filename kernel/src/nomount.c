@@ -313,7 +313,8 @@ static __always_inline int nm_revalidate_backing_child(struct inode *parent_inod
 
     if (!b_dir) return nm_drop_dentry(dentry, flags);
     backing_parent = pinfo->r_path.dentry;
-    if (READ_ONCE(backing_parent->d_flags) & (DCACHE_OP_HASH | DCACHE_OP_COMPARE))
+    if ((READ_ONCE(backing_parent->d_flags) & (DCACHE_OP_HASH | DCACHE_OP_COMPARE)) &&
+        !nm_backing_exact_names(b_dir))
         goto slow_lookup;
 
     if (flags & LOOKUP_RCU) mask |= MAY_NOT_BLOCK;

@@ -336,6 +336,9 @@ struct nm_del_hdr {
 #ifndef IS_ENCRYPTED
 # define IS_ENCRYPTED(inode) false
 #endif
+#ifndef IS_CASEFOLDED
+# define IS_CASEFOLDED(inode) false
+#endif
 
 #ifndef NM_HAS_ITERATE
 # if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
@@ -488,6 +491,12 @@ static bool nm_is_direct_fs_supported(struct super_block *sb)
 {
     unsigned long m = sb->s_magic;
     return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == RAMFS_MAGIC || nm_is_immutable_fs(sb);
+}
+
+static inline bool nm_backing_exact_names(struct inode *dir)
+{
+    unsigned long m = dir->i_sb->s_magic;
+    return (m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC) && !IS_CASEFOLDED(dir);
 }
 
 static bool nm_is_native_fs_supported(struct super_block *sb)
