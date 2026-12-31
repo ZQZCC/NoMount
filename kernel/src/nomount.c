@@ -528,11 +528,15 @@ out:
 }
 
 /** Iterate / Readdir **/
+#define NM_CNT_GLOBAL(v) ((v) & 0xFFFFU)
+#define NM_CNT_UID(v)    ((v) >> 16)
+
 struct nm_proxy_ctx {
     struct dir_context ctx;
     struct dir_context *orig_ctx;
     struct nm_node *dir_node;
     uid_t fsuid;
+    u16 filter_mask;
     bool emitted, stopped;
     bool native_view;
 };
@@ -555,8 +559,7 @@ static NM_ACTOR_RET nm_actor_proxy(struct dir_context *ctx, const char *name, in
     NM_ACTOR_RET ret;
 
     if (proxy->dir_node && likely(namelen > 0)) {
-        u16 mask = READ_ONCE(proxy->dir_node->filter_mask);
-        if (mask != 0xFFFF && proxy->native_view && !(mask & nm_filter_bit(name, namelen))) goto emit;
+        if (proxy->filter_mask != 0xFFFF && !(proxy->filter_mask & nm_filter_bit(name, namelen))) goto emit;
         rcu_guard();
         struct nm_node *node = nm_find_child(proxy->dir_node, name, namelen);
         struct nm_rule *rule = node ? nm_select_rule(node, proxy->fsuid) : NULL;
@@ -832,29 +835,28 @@ static int nm_iterate_backing(struct file *file, struct file *real_file, struct 
 }
 
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
-                           struct nm_node *dir_node, struct file *real_file, struct nm_cursor_state *st)
+                           struct nm_node *dir_node, struct file *real_file, struct nm_cursor_state *st,
+                           uid_t fsuid, u16 filter_mask, bool need_emit)
 {
     bool native_view = real_file == file;
-    uid_t fsuid = current_fsuid().val;
-    bool uid_blocked = nm_is_uid_blocked(fsuid);
     loff_t prev;
     int res;
 
-    if (unlikely(uid_blocked && !native_view))
+    if (unlikely(!native_view && nm_is_uid_blocked(fsuid)))
         return 0;
     if (unlikely(st->phase == NM_CURSOR_VIRTUAL))
-        return likely(!uid_blocked) ? nm_emit_virtual_children(file, ctx, dir_node, fsuid, real_file, 0, st) : 0;
+        return nm_emit_virtual_children(file, ctx, dir_node, fsuid, real_file, 0, st);
     if (!fop) {
         if (ctx->pos < 2 && !dir_emit_dots(file, ctx)) return 0;
         return nm_emit_virtual_children(file, ctx, dir_node, fsuid, real_file, 2, st);
     }
-    if (unlikely(uid_blocked || !dir_node))
+    if (unlikely(!dir_node || !rcu_access_pointer(dir_node->children)))
         return nm_iterate_backing(file, real_file, ctx, fop);
 
     struct nm_proxy_ctx proxy_ctx = {
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
-        .dir_node = native_view && !smp_load_acquire(&dir_node->filter_count) ? NULL : dir_node,
-        .fsuid = fsuid, .native_view = native_view,
+        .dir_node = filter_mask ? dir_node : NULL, .fsuid = fsuid,
+        .filter_mask = filter_mask, .native_view = native_view,
     };
     do {
         prev = proxy_ctx.ctx.pos;
@@ -863,7 +865,7 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
     ctx->pos = proxy_ctx.ctx.pos;
     if (res < 0 || proxy_ctx.stopped) return res;
     if (proxy_ctx.emitted && !nm_native_readdir_eof(file_inode(real_file), ctx->pos)) return res;
-    if (native_view && !READ_ONCE(dir_node->emit_count)) return res;
+    if (!need_emit) return res;
     return nm_emit_virtual_children(file, ctx, dir_node, fsuid, real_file, nm_cursor_base(ctx->pos), st);
 }
 
@@ -908,6 +910,9 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     struct nm_node *n, *dir_node = NULL;
     struct nm_dir_ops *nm_fop;
     struct nm_cursor_state st = nm_cursor_get(file);
+    uid_t fsuid = current_fsuid().val;
+    u16 filter_mask = 0;
+    bool need_emit = false;
     int res;
 
     if (unlikely(st.phase == NM_CURSOR_EOF)) return 0;
@@ -915,17 +920,42 @@ static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx)
     rcu_read_lock();
     orig_fop = rcu_dereference(file->f_op);
     if ((nm_fop = nm_get_nm_fop(orig_fop))) {
+        struct nm_child_array *array;
         orig_fop = nm_fop->orig_fop;
-        if ((n = rcu_dereference(nm_fop->node)) && rcu_access_pointer(n->children) &&
-            (READ_ONCE(n->emit_count) || READ_ONCE(n->filter_count) || st.phase == NM_CURSOR_VIRTUAL) && atomic_inc_not_zero(&n->refs))
-            dir_node = n;
+        if (!nm_is_uid_blocked_rcu(fsuid) && (n = rcu_dereference(nm_fop->node)) && (array = rcu_dereference(n->children))) {
+            if (unlikely(st.phase == NM_CURSOR_VIRTUAL)) {
+                need_emit = true;
+            } else {
+                u32 fcnt = smp_load_acquire(&n->filter_counts);
+                u32 ecnt = smp_load_acquire(&n->emit_counts);
+
+                need_emit = ecnt != 0;
+                if (NM_CNT_GLOBAL(fcnt) || (fcnt && array->count > 64)) {
+                    filter_mask = READ_ONCE(n->filter_mask);
+                } else if (array->count <= 64 && (fcnt || (ecnt && !NM_CNT_GLOBAL(ecnt)))) {
+                    struct nm_child *entries = nm_entries(array);
+                    need_emit = NM_CNT_GLOBAL(ecnt) != 0;
+                    for (int i = 0; i < array->count; i++) {
+                        struct nm_node *child = entries[i].node;
+                        struct nm_rule *rule = nm_select_rule(child, fsuid);
+                        if (!rule || !nm_rule_needs_readdir(child, rule)) continue;
+                        if (!(child->flags & NM_NODE_NATIVE_ABSENT))
+                            filter_mask |= nm_filter_bit(nm_node_name(child), child->name_len);
+                        if (!(rule->flags & NM_FLAG_WHITEOUT)) need_emit = true;
+                        if ((filter_mask == 0xFFFF || !fcnt) && need_emit) break;
+                    }
+                }
+            }
+            if ((filter_mask || need_emit) && atomic_inc_not_zero(&n->refs))
+                dir_node = n;
+        }
     }
     rcu_read_unlock();
 
     if (unlikely(!orig_fop)) return -ENOTDIR;
-    if (unlikely(!dir_node))
+    if (!dir_node)
         return unlikely(st.phase == NM_CURSOR_VIRTUAL) ? 0 : nm_call_iterate(file, ctx, orig_fop);
-    res = nm_iterate_view(file, ctx, orig_fop, dir_node, file, &st);
+    res = nm_iterate_view(file, ctx, orig_fop, dir_node, file, &st, fsuid, filter_mask, need_emit);
     nm_node_put(dir_node);
     return res;
 }
@@ -1382,7 +1412,8 @@ static int nm_dir_iterate_dir(struct file *file, struct dir_context *ctx)
     real_file = info->r_path.dentry ? file->private_data : NULL;
     st = BITS_PER_LONG == 64 && !real_file ? nm_cursor_unpack(file) : nm_cursor_get(file);
     if (unlikely(st.phase == NM_CURSOR_EOF)) return 0;
-    return nm_iterate_view(file, ctx, real_file && !info->opaque ? real_file->f_op : NULL, info->node, real_file, &st);
+    return nm_iterate_view(file, ctx, real_file && !info->opaque ? real_file->f_op : NULL, info->node, real_file, &st,
+                           current_fsuid().val, 0xFFFF, true);
 }
 
 static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
@@ -1940,30 +1971,41 @@ static void nm_rebuild_children(struct nm_child_array *array, struct nm_child_ar
         entries[--array->starts[nm_child_bucket(array, extra.hash)]] = extra;
 }
 
-enum { NM_FILTER = 1, NM_EMIT = 2 };
+enum { NM_FILTER_G = 1 << 0, NM_FILTER_U = 1 << 1, NM_EMIT_G = 1 << 2, NM_EMIT_U = 1 << 3 };
+
+static inline u32 nm_adj_count(u32 packed, int bits, int delta)
+{
+    u32 g = NM_CNT_GLOBAL(packed), u = NM_CNT_UID(packed);
+    if ((bits & 1) && g < 0xFFFFU) g += delta;
+    if ((bits & 2) && u < 0xFFFFU) u += delta;
+    return (u << 16) | g;
+}
 
 static int nm_readdir_work(struct nm_node *node, struct nm_rule_array *rules)
 {
     int work = 0;
     for (int i = 0; rules && i < rules->count; i++) {
         struct nm_rule *rule = &rules->rules[i];
+        int shift;
         if (!nm_rule_needs_readdir(node, rule)) continue;
-        if (!(node->flags & NM_NODE_NATIVE_ABSENT)) work = NM_FILTER;
-        if (!(rule->flags & NM_FLAG_WHITEOUT)) return work | NM_EMIT;
+        shift = (i == 0 && rules->uid_count != rules->count) ? 0 : 1;
+        if (!(node->flags & NM_NODE_NATIVE_ABSENT)) work |= NM_FILTER_G << shift;
+        if (!(rule->flags & NM_FLAG_WHITEOUT)) work |= NM_EMIT_G << shift;
     }
     return work;
 }
 
 static void nm_adjust_readdir_counts(struct nm_node *parent, struct nm_node *node, int work, int delta)
 {
-    if (work & NM_FILTER) {
+    if (work & (NM_FILTER_G | NM_FILTER_U)) {
         if (delta > 0) {
-            u16 mask = parent->filter_count ? parent->filter_mask : 0;
+            u16 mask = parent->filter_counts ? parent->filter_mask : 0;
             WRITE_ONCE(parent->filter_mask, mask | nm_filter_bit(nm_node_name(node), node->name_len));
         }
-        smp_store_release(&parent->filter_count, parent->filter_count + delta);
+        smp_store_release(&parent->filter_counts, nm_adj_count(parent->filter_counts, work, delta));
     }
-    if (work & NM_EMIT) WRITE_ONCE(parent->emit_count, parent->emit_count + delta);
+    if (work & (NM_EMIT_G | NM_EMIT_U))
+        smp_store_release(&parent->emit_counts, nm_adj_count(parent->emit_counts, work >> 2, delta));
 }
 
 static void nm_put_pinned_path_locked(struct nm_node *node)
@@ -1980,8 +2022,8 @@ static void nm_publish_child_view_locked(struct nm_node *node, struct nm_child_a
     struct nm_child_array *old = rcu_dereference_protected(node->children, lockdep_is_held(&nm_mutex));
     rcu_assign_pointer(node->children, children);
     if (!children) {
-        WRITE_ONCE(node->emit_count, 0);
-        smp_store_release(&node->filter_count, 0);
+        smp_store_release(&node->emit_counts, 0);
+        smp_store_release(&node->filter_counts, 0);
         nm_put_pinned_path_locked(node);
     }
     if (old) kfree_rcu(old, rcu);

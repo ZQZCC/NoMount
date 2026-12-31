@@ -137,7 +137,7 @@ struct nm_node {
     struct nm_node *parent;
     struct path pinned_path;
     unsigned long v_ino;
-    int emit_count, filter_count;
+    u32 emit_counts, filter_counts;
     u32 path_hash;
     u16 path_len;
     u16 name_hash;
