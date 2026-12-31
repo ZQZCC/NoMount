@@ -370,20 +370,25 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
         parent_node = rcu_dereference(iop->node);
     }
 
+    bool inherit = false;
+    if (!virtual && (!parent_node || !rcu_access_pointer(parent_node->children))) goto done;
+
+    bool uid_active = nm_uid_filter_active();
+    uid_t fsuid = 0;
+    if (unlikely(uid_active)) {
+        fsuid = current_fsuid().val;
+        if (nm_is_uid_blocked_rcu(fsuid)) goto done;
+    }
+
     struct nm_inode_info *bound = virtual ? rcu_dereference(inode->i_private) : NULL;
     struct nm_node *node = bound ? bound->node : NULL;
-    bool inherit = bound && !node;
+    inherit = bound && !node;
     if (!node || READ_ONCE(node->parent) != parent_node || !nm_child_matches(node, name->name, name->len) || !(arr = rcu_dereference(node->rules))) {
         node = nm_find_child(parent_node, name->name, name->len);
         arr = node ? rcu_dereference(node->rules) : NULL;
     }
-    if (arr && !arr->uid_count && !nm_uid_filter_active()) {
-        rule = arr->rules;
-    } else if (arr || inherit) {
-        uid_t fsuid = current_fsuid().val;
-        if (nm_is_uid_blocked_rcu(fsuid)) inherit = false;
-        else rule = nm_rule_for_uid(arr, fsuid);
-    }
+    if (arr)
+        rule = arr->uid_count ? nm_rule_for_uid(arr, uid_active ? fsuid : current_fsuid().val) : arr->rules;
     if (rule) {
         if (rule->flags & NM_FLAG_WHITEOUT)
             match_rule = !inode;
@@ -397,6 +402,7 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
                          nm_inode_matches_attrs(inode, bound->r_inode);
     }
 
+done:
     if (!rule && !virtual) {
         const struct dentry_operations *orig = iop && READ_ONCE(dentry->d_op) == &iop->fake_dops ? nm_get_orig_dops(iop) : NULL;
         if (!(flags & LOOKUP_RCU)) rcu_read_unlock();
