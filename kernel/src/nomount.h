@@ -282,6 +282,12 @@ struct nm_del_hdr {
     #define IDMAP_CALL /* Nothing */
 #endif
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+    #define NM_FILLATTR_MASK request_mask,
+#else
+    #define NM_FILLATTR_MASK /* Nothing */
+#endif
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
     #define NM_ACTOR_RET bool
     #define NM_ACTOR_CONTINUE true

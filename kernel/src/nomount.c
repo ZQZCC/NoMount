@@ -1295,20 +1295,18 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
 #endif
     struct inode *v_inode = d_backing_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
+    struct inode *r_inode;
     bool immutable = nm_is_immutable_fs(v_inode->i_sb);
-    int res;
+    int res = 0;
 
     if (unlikely(!info)) return -EIO;
-    if (info->r_inode && (immutable || S_ISREG(v_inode->i_mode))) {
-        nm_sync_inode_size(v_inode, info->r_inode);
-        nm_sync_inode_bytes(v_inode, info->r_inode);
+    r_inode = info->r_inode;
+    if (r_inode && (immutable || S_ISREG(v_inode->i_mode))) {
+        nm_sync_inode_size(v_inode, r_inode);
+        nm_sync_inode_bytes(v_inode, r_inode);
     }
-    if (immutable || unlikely(!info->r_path.dentry)) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        generic_fillattr(IDMAP_CALL request_mask, v_inode, stat);
-#else
-        generic_fillattr(IDMAP_CALL v_inode, stat);
-#endif
+    if (immutable || unlikely(!r_inode)) {
+        generic_fillattr(IDMAP_CALL NM_FILLATTR_MASK v_inode, stat);
 #if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64 && (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0) || defined(NM_HAS_GETATTR_REQUEST_MASK))
         if (v_inode->i_sb->s_magic == EROFS_SUPER_MAGIC_V1) {
             stat->attributes |= STATX_ATTR_IMMUTABLE;
@@ -1318,11 +1316,15 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
         return 0;
     }
 
+    if (r_inode->i_op->getattr) {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(NM_HAS_GETATTR_REQUEST_MASK)
-    res = vfs_getattr_nosec(&info->r_path, stat);
+        res = r_inode->i_op->getattr(info->r_path.mnt, info->r_path.dentry, stat);
 #else
-    res = vfs_getattr_nosec(&info->r_path, stat, request_mask, query_flags);
+        res = r_inode->i_op->getattr(IDMAP_PATH(info->r_path) &info->r_path, stat, request_mask, query_flags);
 #endif
+    } else {
+        generic_fillattr(IDMAP_PATH(info->r_path) NM_FILLATTR_MASK r_inode, stat);
+    }
     if (likely(res == 0)) {
         stat->ino = v_inode->i_ino;
         stat->dev = v_inode->i_sb->s_dev;
