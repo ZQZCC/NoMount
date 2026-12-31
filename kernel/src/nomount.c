@@ -200,13 +200,18 @@ static bool nm_inode_matches_attrs(struct inode *inode, struct inode *r_inode)
     return !r_inode || nm_inode_is_new(inode) || (inode->i_mode == nm_visible_mode(r_inode->i_mode) && uid_eq(inode->i_uid, r_inode->i_uid) && gid_eq(inode->i_gid, r_inode->i_gid));
 }
 
-static bool nm_inode_matches_binding(struct inode *inode, const struct path *path, const void *node, bool opaque)
+static bool nm_rebound_dir(struct dentry *dentry, struct dentry *old)
 {
-    struct nm_inode_info *info = READ_ONCE(inode->i_private);
+    unsigned int hash;
+    bool match;
 
-    if (!info || info->node != node || !path_equal(&info->r_path, path) || (node && info->opaque != opaque))
+    if (!dentry || !old || d_mountpoint(dentry) || (READ_ONCE(dentry->d_flags) & DCACHE_OP_REVALIDATE))
         return false;
-    return nm_inode_matches_attrs(inode, info->r_inode);
+    spin_lock(&old->d_lock);
+    match = (!d_inode(old) || !READ_ONCE(d_inode(old)->i_nlink)) &&
+            nm_backing_name_matches(dentry, old->d_parent, &old->d_name, &hash);
+    spin_unlock(&old->d_lock);
+    return match;
 }
 
 static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *rule)
@@ -366,7 +371,10 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
             match_rule = !inode;
         else if (virtual) {
             if (rule->flags & NM_FLAG_IS_DIR)
-                match_rule = nm_inode_matches_binding(inode, &rule->r_path, node, rule->flags & NM_FLAG_OPAQUE);
+                match_rule = bound && bound->node == node && bound->opaque == !!(rule->flags & NM_FLAG_OPAQUE) &&
+                             (!bound->r_inode || READ_ONCE(bound->r_inode->i_nlink)) && bound->r_path.mnt == rule->r_path.mnt &&
+                             (bound->r_path.dentry == rule->r_path.dentry || nm_rebound_dir(bound->r_path.dentry, rule->r_path.dentry)) &&
+                             nm_inode_matches_attrs(inode, bound->r_inode);
             else
                 match_rule = nm_binding_matches_rule(inode, rule);
         }
@@ -391,7 +399,12 @@ static int nm_cached_inode_set(struct inode *inode, void *data) { return 0; }
 static int nm_cached_inode_test(struct inode *inode, void *data)
 {
     struct nm_rule_info *rule = data;
-    return nm_inode_is_virtual(inode) && nm_inode_matches_binding(inode, &rule->r_path, rule->node, rule->flags & NM_FLAG_OPAQUE);
+    struct nm_inode_info *info;
+
+    if (!nm_inode_is_virtual(inode)) return 0;
+    info = READ_ONCE(inode->i_private);
+    return info && info->node == rule->node && path_equal(&info->r_path, &rule->r_path) &&
+           info->opaque == !!(rule->flags & NM_FLAG_OPAQUE) && nm_inode_matches_attrs(inode, info->r_inode);
 }
 
 /** Path rebinding **/
@@ -456,18 +469,24 @@ static struct dentry *nm_materialize_rule(struct inode *dir, struct dentry *dent
         if (err) { res = ERR_PTR(err); goto out; }
     }
 
-    inode = iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
+    bool private_dir = rule_info->backing_child && S_ISDIR(d_inode(rule_info->r_path.dentry)->i_mode);
+    inode = private_dir ? new_inode(dir->i_sb) :
+            iget5_locked(dir->i_sb, rule_info->key, nm_cached_inode_test, nm_cached_inode_set, rule_info);
     if (!inode) goto out;
 
-    if (nm_inode_is_new(inode)) {
-        if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) { iget_failed(inode); goto out; }
+    if (private_dir || nm_inode_is_new(inode)) {
+        if (!(info = kmalloc(sizeof(*info), GFP_KERNEL))) {
+            if (private_dir) iput(inode);
+            else iget_failed(inode);
+            goto out;
+        }
         *info = (struct nm_inode_info){
             .r_path = rule_info->r_path, .node = rule_info->node,
             .opaque = rule_info->flags & NM_FLAG_OPAQUE,
             .backing_child = rule_info->backing_child,
         };
         nm_init_prealloc_inode(inode, info, rule_info->v_ino);
-        unlock_new_inode(inode);
+        if (!private_dir) unlock_new_inode(inode);
     }
     res = d_splice_alias(inode, dentry);
     if (!IS_ERR(res))
